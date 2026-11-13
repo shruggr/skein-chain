@@ -3,33 +3,28 @@
 //! settlement, broadcasts — under the head `<app>/state` (skein-sdk
 //! `chain.state`; docs/CHAIN.md). Everyone else reads it by CID.
 //!
-//! Stepped on:
+//! skein next (SPEC.md section 6). Its rows (etc/app.json):
 //!
-//!   box `chain`, a message {fn, args}     from a caller the kernel admits (skein#143: an open route, filter kernel.beef — the instance's own apps, root):
-//!       ingest {beef}     record a BEEF: the envelope the kernel's door wrote (skein #121, #146), or bytes. Proven (its BUMPs verify against our headers): answered at
-//!                         once. Unproven: recorded and broadcast (the event the host carries to its
-//!                         network); not answered (0.12.0: no status but a rejection or a proof ever
-//!                         comes, and those are facts). 0.8.0: no watchers — every status of a
-//!                         transaction (below) is a fact.
-//!       status {txid}     the transaction's state (CIDs: tx, block, settlement, broadcast)
-//!       proof {txid}      where its proof is: the header's CID, height, depth, position
-//!   box `chain`, an event (no sender)    the host's wiring: `chain` ({root, height}: the host chain's
-//!                                        record, shruggr/skein#156 — sent once per block, and once at
-//!                                        install and at each start) from its headers tracker; `proof`
-//!                                        ({subject, txid, path, …}) from its broadcaster, for a
-//!                                        transaction no thread awaits. A `header` event is refused
-//!                                        (BadEvent): the header chain is the host's
-//!   box `chain/status`, a message        a status provider's ({kind: "status", txid, txStatus, …},
-//!                                        about its subject), for a transaction no thread awaits.
-//!                                        0.12.0 (David 2026-11-11): only a rejection (REJECTED: the
-//!                                        transaction is invalid) or a proof means anything; any other
-//!                                        status changes nothing (the host keeps those)
-//!   a thread resting after a broadcast   its transactions' proofs (input `event`), statuses (input
-//!                                        `message`); it has no deadline of its own
+//!   event `chain`          handler chain.pointer   the host chain's pointer {kind: "chain", root,
+//!                                                  height}: unsigned, unchecked; this state's headers
+//!                                                  point at the host chain record (State.pointAt)
+//!   event `chain/proof`    checks [chain.proof]    a merkle proof {kind: "proof", subject | txid,
+//!                          handler chain.merkle    path} for a held transaction: checked BEFORE the
+//!                                                  entry (its root our header's; an early one refused),
+//!                                                  then saved
+//!   request /chain/rejected  role chain.status     a rejection, the one status resting on someone's
+//!                          handler chain.rejected  word: body dag-cbor {txid, txStatus}; only a
+//!                                                  rejection word (REJECTED, INVALID, MALFORMED)
+//!                                                  changes anything; not held → outcome `unknown`.
+//!                                                  Answered {status: 200, body: {txid, outcome}}
 //!
-//! Called (`kind: "call"`, an in-VM or kernel call): `status` and `proof`, the
-//! same answers as dag-cbor on stdout; they write nothing. `ingest` (0.10.0): an in-VM call from a
-//! step only (it writes in that step); a kernel call of it is refused.
+//! Its functions as checks (calls, `check: true`; named in other apps' rows): `beef` (chain.beef:
+//! every BEEF the package carries proven, the blocks named, the package handed back with envelopes),
+//! `proof` (chain.proof), `unspent` (chain.unspent, a recheck at COMMIT). Its in-VM call: `ingest
+//! {beef}` from another app's step — recorded in that step (an envelope over a pointer record the
+//! driving entry's door.blocks lists: without proving again; anything else verified in full), each
+//! transaction left unproven broadcast (an emit), answered {txid, status, height?, reason?, by?}.
+//! src/checks.zig holds the four, pure.
 //!
 //! The header chain is the host's (shruggr/skein#156): kept once per host by
 //! its kernel process, in the `host/chain` set every instance reads. A `chain`
@@ -38,13 +33,11 @@
 //! reverts the proofs above the fork, as a heavier branch always did.
 //!
 //! Every status of a transaction a step comes to is recorded (the state) and emitted as the fact
-//! `<app>/tx/<txid>` (skein 0.5.0's event index; listeners rest on the name, skein 0.5.4), in four
-//! words (0.10.0, David 2026-11-09): `pending` (at intake: held, broadcast asked for; 0.12.0: until a
-//! rejection or a proof), `seen` (0.12.0: only after a reorg, with `reason: "reorged"`: it was mined
-//! and its block left our best chain), `mined` (`height`),
-//! `rejected` (`reason`; `by` the winner of a double spend or the root of an input-rejected
-//! cascade). EVERY transaction gets one at intake (skein-sdk 0.19.0 `added`), and an ingest
-//! emits its subject's status as it stands. None is final: a later proof is `mined`.
+//! `<app>/tx/<txid>`, in four words (0.10.0, David 2026-11-09): `pending` (at intake: held, broadcast
+//! asked for; until a rejection or a proof), `seen` (only after a reorg, with `reason: "reorged"`),
+//! `mined` (`height`), `rejected` (`reason`; `by` the winner of a double spend or the root of an
+//! input-rejected cascade). EVERY transaction gets one at intake (skein-sdk 0.19.0 `added`): the host
+//! follows it (SPEC 6). None is final: a later proof is `mined`.
 //!
 //! Output states (0.10.0): when the app first holds a transaction T it subscribes its fn
 //! `outputs` to `<app>/tx/<T>`; each status fact of T steps it — the outputs T spends walked
@@ -59,16 +52,16 @@
 //! input-rejected by the root, or revived and broadcast again), `block` on a mined transaction's
 //! `<app>/block/<hash>` (shape.blockFacts: seen/reorged, or mined again).
 //!
-//! `ingest` is also an in-VM call (0.10.0): from a program's step, the app writes, subscribes,
-//! emits the statuses and the broadcast in that step (`ingestCall`).
-//!
-//! Every step keeps a result record and prints its CID:
-//!   {kind: "chain-result", op, chain?: {root, height, fork}, fn?, txid?, status?, error?, facts?: [{event, status}], answered, broadcast, awaited?, state}
+//! Every step keeps a result record:
+//!   {kind: "chain-result", op: "pointer" | "merkle" | "rejected", chain?: {root, height, fork}, txid?, txStatus?, outcome?, facts?: [{event, status}], state}
 //!   {kind: "chain-result", op: "outputs", txid, posted}   (a status fact's subscription step; the output facts not listed)
+//! and prints its CID; the request handler (`rejected`) prints its answer instead.
 const std = @import("std");
 const c = @import("chain");
 const vm = @import("vm.zig");
 const shape = @import("shape.zig");
+const checks = @import("checks.zig");
+const chaindoor = @import("chaindoor");
 
 const cbor = c.cbor;
 const Value = cbor.Value;
@@ -100,17 +93,6 @@ const Step = struct {
     conf: shape.Config,
     st: State,
     fields: std.ArrayList(cbor.Entry) = .empty,
-    /// Answers to send: (to, box, body).
-    answers: std.ArrayList(struct { []const u8, []const u8, Value }) = .empty,
-    /// Transactions this step registered (an ingest): broadcast and awaited.
-    to_broadcast: std.ArrayList([32]u8) = .empty,
-    /// Transactions this thread rests on after the step.
-    awaited: std.ArrayList([32]u8) = .empty,
-    writes: bool = true,
-    /// A proof event's `via` (it came by a route's wiring, not the host's broadcaster): on the result record.
-    via: ?[]const u8 = null,
-    /// The transaction an ingest came to (0.8.0): its status at the ingest is a fact too.
-    ingested: ?[32]u8 = null,
 
     fn field(self: *Step, key: []const u8, v: Value) !void {
         try self.fields.append(self.a, .{ .key = key, .value = v });
@@ -118,10 +100,12 @@ const Step = struct {
     fn hex(self: *Step, txid: [32]u8) !Value {
         return .{ .text = try self.a.dupe(u8, &c.header.toHex(txid)) };
     }
-    fn answer(self: *Step, to: []const u8, box: []const u8, body: Value) !void {
-        try self.answers.append(self.a, .{ to, box, body });
-    }
 };
+
+/// The row handlers (etc/app.json): the pointer event, the proof event, the rejection request.
+const POINTER_FN = "pointer";
+const MERKLE_FN = "merkle";
+const REJECTED_FN = "rejected";
 
 fn run(a: Allocator) anyerror!void {
     const in = try vm.input(a);
@@ -133,51 +117,30 @@ fn run(a: Allocator) anyerror!void {
     var p = Step{ .a = a, .conf = conf, .st = try loadState(a, s, state, conf.network) };
     p.st.now = @intCast(in.getUint("at") orelse return error.BadInput);
     const args = in.get("args") orelse return error.BadInput;
-    var op: []const u8 = "event";
+    const func = args.getText("fn") orelse "";
 
     // 0.10.0: a status fact of a transaction we hold steps the subscription made when it was taken in.
-    if (eql(u8, args.getText("fn") orelse "", OUTPUTS_FN) and args.getCid("event") != null) return onOutputs(a, &p, args);
+    if (eql(u8, func, OUTPUTS_FN) and args.getCid("event") != null) return onOutputs(a, &p, args);
     // 0.11.0: a linkage fact of a transaction we hold steps the subscription made when it was taken in.
-    if (eql(u8, args.getText("fn") orelse "", PROOF_FN) and args.getCid("event") != null) return onProven(a, &p, args, state, head_name);
+    if (eql(u8, func, PROOF_FN) and args.getCid("event") != null) return onProven(a, &p, args, state, head_name);
     // 0.11.0: a parent's status fact, and a block's place, step the subscriptions made for what depends on them.
-    if (eql(u8, args.getText("fn") orelse "", PARENTS_FN) and args.getCid("event") != null) return onParents(a, &p, args, state, head_name);
-    if (eql(u8, args.getText("fn") orelse "", CHILDREN_FN) and args.getCid("event") != null) return onChildren(a, &p, args, state, head_name);
-    if (eql(u8, args.getText("fn") orelse "", BLOCK_FN) and args.getCid("event") != null) return onBlock(a, &p, args, state, head_name);
+    if (eql(u8, func, PARENTS_FN) and args.getCid("event") != null) return onParents(a, &p, args, state, head_name);
+    if (eql(u8, func, CHILDREN_FN) and args.getCid("event") != null) return onChildren(a, &p, args, state, head_name);
+    if (eql(u8, func, BLOCK_FN) and args.getCid("event") != null) return onBlock(a, &p, args, state, head_name);
 
-    const woke = in.getBool("woke") orelse false;
-    if (in.get("event") != null or in.get("message") != null or woke) {
-        // A thread resting after a broadcast: what it awaits, from the result its last step kept.
-        op = "callback";
-        const prior = try awaitedFromTip(a, in);
-        if (in.get("event")) |e| {
-            const ev = try s.getValue(a, e.getCid("event") orelse return error.BadInput);
-            try onEvent(&p, ev);
-        } else if (in.get("message")) |m| {
-            const body = try s.getValue(a, m.getCid("body") orelse return error.BadInput);
-            const subject = m.getCid("subject") orelse return error.BadInput;
-            try onStatus(&p, c.store.bitcoinHash(subject) orelse return error.BadInput, body);
-        } else {
-            // A thread resting with a deadline set before abandonment was removed (skein-chain#1): it rests again.
-            try p.field("woke", .{ .boolean = true });
-        }
-        for (prior) |t| if ((try p.st.broadcastRecord(t)) != null) try p.awaited.append(a, t);
-    } else if (args.getCid("event")) |ec| {
-        try onEvent(&p, try s.getValue(a, ec));
-    } else if (eql(u8, args.getText("box") orelse "", "chain/status") and args.getCid("body") != null) {
-        op = "status";
-        const body = try s.getValue(a, args.getCid("body").?);
-        const txid = c.header.fromHex(body.getText("txid") orelse return error.BadEvent) catch return error.BadEvent;
-        try onStatus(&p, txid, body);
-    } else if (args.getCid("body")) |bc| {
-        op = "call";
-        try onMessage(&p, args, try s.getValue(a, bc));
+    var answer: ?Value = null;
+    if (eql(u8, func, POINTER_FN) or eql(u8, func, MERKLE_FN)) {
+        const ev = try s.getValue(a, args.getCid("event") orelse return error.BadInput);
+        try onEvent(&p, func, ev);
+    } else if (eql(u8, func, REJECTED_FN)) {
+        answer = try onRejected(&p, args);
     } else return error.BadInput;
 
     // 0.8.0 (David 2026-11-09): every status of a transaction this step came to — rejected,
     // mined (with its height), reorged — is recorded (the state) and emitted as the fact
-    // `<app>/tx/<txid>` {status, height?}; no watchers. A reorg this step turned proven transactions
-    // back to unproven is broadcast nowhere (0.7.1): the fact `reorged`; the new proof arrives as the
-    // first did, through the host's status feed, and is the fact `mined` again.
+    // `<app>/tx/<txid>` {status, height?}. A reorg this step turned proven transactions back to
+    // unproven is broadcast nowhere (0.7.1): the fact `reorged`; the new proof arrives as the first
+    // did, and is the fact `mined` again.
     // 0.10.0: each transaction newly held is tied to its outputs' states: its status fact steps
     // `outputs` (subscribed here; a subscription made in this step hears this step's facts too).
     try subscribeAdded(a, &p.st, conf.app);
@@ -185,7 +148,7 @@ fn run(a: Allocator) anyerror!void {
     // every block a linkage names that moved, `<app>/block/<hash>`.
     for (try shape.proofEvents(a, &p.st, conf.app)) |e| _ = try vm.emitEvent(a, e);
     for (try shape.blockEvents(a, &p.st, conf.app)) |e| _ = try vm.emitEvent(a, e);
-    const facts = try shape.statusEvents(a, &p.st, conf.app, p.ingested);
+    const facts = try shape.statusEvents(a, &p.st, conf.app, null);
     try raise(a, &p.st, conf.app, facts);
     if (facts.len > 0) {
         const names = try a.alloc(Value, facts.len);
@@ -196,43 +159,21 @@ fn run(a: Allocator) anyerror!void {
         try p.field("facts", .{ .array = names });
     }
 
-    var new_state: ?[]const u8 = state;
-    if (p.writes) {
-        new_state = try p.st.save();
-        if (state == null or !eql(u8, state.?, new_state.?)) try vm.advance(head_name, new_state.?);
-    }
-    // Broadcast (the event the host carries) and await: what this step registered, and what it already awaited.
-    for (p.to_broadcast.items) |t| {
-        try vm.broadcast(a, t, (try p.st.beefOf(t)).?);
-        if (!contains(p.awaited.items, t)) try p.awaited.append(a, t);
-    }
-    var sent: u64 = 0;
-    const me = if (in.get("self")) |sf| sf.getBytes("identity") else null;
-    for (p.answers.items) |x| if (try vm.reachable(a, x[0], me)) {
-        _ = try vm.send(a, x[0], x[1], x[2]);
-        sent += 1;
-    };
-    if (p.awaited.items.len > 0) {
-        const hexes = try a.alloc(Value, p.awaited.items.len);
-        for (p.awaited.items, hexes) |t, *h| {
-            try vm.awaitRecord(&c.store.hashCid(.tx, t));
-            h.* = try p.hex(t);
-        }
-        try p.field("awaited", .{ .array = hexes });
-    }
+    const new_state = try p.st.save();
+    if (state == null or !eql(u8, state.?, new_state)) try vm.advance(head_name, new_state);
     var out: std.ArrayList(cbor.Entry) = .empty;
     try out.appendSlice(a, &.{
         .{ .key = "kind", .value = .{ .text = "chain-result" } },
-        .{ .key = "op", .value = .{ .text = op } },
+        .{ .key = "op", .value = .{ .text = func } },
     });
     try out.appendSlice(a, p.fields.items);
-    try out.appendSlice(a, &.{
-        .{ .key = "answered", .value = .{ .uint = p.answers.items.len } },
-        .{ .key = "sent", .value = .{ .uint = sent } },
-        .{ .key = "broadcast", .value = .{ .uint = p.to_broadcast.items.len } },
-        .{ .key = "state", .value = if (new_state) |ns| .{ .cid = ns } else .null },
-    });
-    _ = try vm.finish(a, .{ .map = out.items });
+    try out.append(a, .{ .key = "state", .value = .{ .cid = new_state } });
+    const rec: Value = .{ .map = out.items };
+    if (answer) |ans| {
+        try vm.keep(try vm.store().putValue(a, rec));
+        return vm.answer(a, ans);
+    }
+    _ = try vm.finish(a, rec);
 }
 
 /// The function the app subscribes, per transaction taken in, to its status fact `<app>/tx/<txid>`.
@@ -397,11 +338,13 @@ fn onOutputs(a: Allocator, p: *Step, args: Value) !void {
     }) });
 }
 
-/// A `chain` or `proof` event (the host's headers tracker and broadcaster).
-fn onEvent(p: *Step, ev: Value) !void {
+/// The pointer event (`pointer`: the host's headers intake) or a proof event (`merkle`: checked by
+/// chain.proof before its entry).
+fn onEvent(p: *Step, func: []const u8, ev: Value) !void {
     const kind = ev.getText("kind") orelse return error.BadEvent;
     try p.field("event", .{ .text = kind });
-    if (eql(u8, kind, "chain")) {
+    if (eql(u8, func, POINTER_FN)) {
+        if (!eql(u8, kind, "chain")) return error.BadEvent;
         // shruggr/skein#156: the host chain's record (read through the host/chain exception, #133).
         const root = ev.getCid("root") orelse return error.BadEvent;
         const got = try p.st.pointAt(root);
@@ -410,38 +353,16 @@ fn onEvent(p: *Step, ev: Value) !void {
             .{ .key = "height", .value = .{ .uint = got.height } },
             .{ .key = "fork", .value = .{ .uint = got.fork } },
         }) });
-    } else if (eql(u8, kind, "proof")) {
-        const txid = if (ev.getCid("subject")) |s| c.store.bitcoinHash(s) orelse return error.BadEvent else c.header.fromHex(ev.getText("txid") orelse return error.BadEvent) catch return error.BadEvent;
-        try p.field("txid", try p.hex(txid));
-        p.via = ev.getText("via");
-        if (p.via) |v| try p.field("via", .{ .text = v });
-        const outcome = p.st.applyStatus(txid, "MINED", ev.getBytes("path") orelse return error.BadEvent) catch |e| switch (e) {
-            error.UnknownTransaction => {
-                try p.field("outcome", .{ .text = "unknown" });
-                return;
-            },
-            error.RootMismatch, error.BadProof => {
-                try p.field("outcome", .{ .text = @errorName(e) });
-                return;
-            },
-            else => return e,
-        };
-        try p.field("outcome", .{ .text = @tagName(outcome) });
-    } else return error.BadEvent;
-}
-
-/// A status provider's status about a transaction.
-fn onStatus(p: *Step, txid: [32]u8, body: Value) !void {
+        return;
+    }
+    if (!eql(u8, kind, "proof")) return error.BadEvent;
+    const txid = checks.proofTxid(ev) orelse return error.BadEvent;
     try p.field("txid", try p.hex(txid));
-    const ts = body.getText("txStatus") orelse "";
-    try p.field("txStatus", .{ .text = ts });
-    const outcome = p.st.applyStatus(txid, ts, body.getBytes("merklePath")) catch |e| switch (e) {
-        error.UnknownTransaction => {
-            try p.field("outcome", .{ .text = "unknown" });
-            return;
-        },
-        error.RootMismatch, error.BadProof => {
-            try p.field("outcome", .{ .text = @errorName(e) });
+    // Checked before the entry (chain.proof). A header that moved between the check and this step
+    // (a pointer event in between) is what is left to meet here: recorded as its outcome.
+    const outcome = p.st.applyStatus(txid, "MINED", ev.getBytes("path") orelse return error.BadEvent) catch |e| switch (e) {
+        error.UnknownTransaction, error.RootMismatch, error.BadProof => {
+            try p.field("outcome", .{ .text = if (e == error.UnknownTransaction) "unknown" else @errorName(e) });
             return;
         },
         else => return e,
@@ -449,97 +370,84 @@ fn onStatus(p: *Step, txid: [32]u8, body: Value) !void {
     try p.field("outcome", .{ .text = @tagName(outcome) });
 }
 
-/// A message in the app's box: {fn, args}.
-fn onMessage(p: *Step, args: Value, body: Value) !void {
+/// A rejection at `/chain/rejected` (role chain.status: the host's status service): body dag-cbor
+/// {txid, txStatus}. Only a rejection word changes anything; a transaction not held: `unknown`.
+/// → the answer {status: 200, type, body: {txid, outcome}} (400: no txid).
+fn onRejected(p: *Step, args: Value) !Value {
     const a = p.a;
-    const message = args.getCid("message") orelse return error.BadInput;
-    const box = args.getText("box") orelse p.conf.app;
-    const sender = args.getBytes("sender");
-    const name = body.getText("fn") orelse "";
-    try p.field("fn", .{ .text = name });
-    const fargs = body.get("args") orelse Value{ .map = &.{} };
-    const outcome = callOf(p, name, fargs) catch |e| Outcome{ .err = .{ .code = "failed", .message = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ @errorName(e), if (vm.lastError().len > 0) ": " else "", vm.lastError() }) } };
-    switch (outcome) {
-        .none => {},
-        .ok => |v| if (sender) |s| try p.answer(s, box, try shape.answerBody(a, name, message, .{ .ok = v })),
-        .err => |f| {
-            try p.field("error", .{ .text = f.message });
-            if (sender) |s| try p.answer(s, box, try shape.answerBody(a, name, message, .{ .err = f }));
-        },
-    }
-}
-
-const Outcome = union(enum) { none, ok: Value, err: shape.Failure };
-
-fn callOf(p: *Step, name: []const u8, fargs: Value) !Outcome {
-    const a = p.a;
-    const f = shape.Fn.parse(name) orelse {
-        p.writes = false;
-        return .{ .err = .{ .code = if (name.len == 0) "bad-request" else "unknown-fn", .message = if (name.len == 0) "not a call: want {fn, args}" else try std.fmt.allocPrint(a, "{s}: the chain app takes ingest, status, proof", .{name}) } };
+    const body = cbor.decode(a, args.getBytes("body") orelse "") catch Value.null;
+    const txid = if (body == .map) (c.header.fromHex(body.getText("txid") orelse "") catch null) else null;
+    const t = txid orelse return httpAnswer(a, 400, .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "error", .value = .{ .text = "want dag-cbor {txid: <64 hex>, txStatus}" } }}) });
+    try p.field("txid", try p.hex(t));
+    const ts = body.getText("txStatus") orelse "";
+    try p.field("txStatus", .{ .text = ts });
+    // Proofs are never signed (SPEC 6): a rejection carries no path.
+    const outcome: []const u8 = if (p.st.applyStatus(t, ts, null)) |o| @tagName(o) else |e| switch (e) {
+        error.UnknownTransaction => "unknown",
+        else => return e,
     };
-    if (fargs != .map) return .{ .err = .{ .code = "bad-args", .message = "args: want a map" } };
-    if (!f.writes()) p.writes = false;
-    switch (f) {
-        .status, .proof => {
-            const txid = (try shape.txidArg(fargs)) orelse return .{ .err = .{ .code = "bad-args", .message = "args.txid: want 64 hex digits" } };
-            try p.field("txid", try p.hex(txid));
-            if (f == .status) return .{ .ok = try shape.txState(a, &p.st, txid) };
-            return if (try shape.proofOf(a, &p.st, txid)) |v| .{ .ok = v } else .{ .err = .{ .code = "failed", .message = "not proven" } };
-        },
-        .ingest => {
-            // shruggr/skein#121, #146: a BEEF comes in as the envelope the kernel's door wrote ({form, beef:
-            // <pointer record CID>, subject?, vout?}; the transactions and BUMPs are blocks in the store), or
-            // as bytes / hex from a caller with no door.
-            const beef = if (fargs.get("beef")) |env| if (env == .map)
-                c.record.wireOf(a, vm.store(), env) catch |e| return .{ .err = .{ .code = "bad-args", .message = try std.fmt.allocPrint(a, "args.beef: not a BEEF envelope over a pointer record held here ({s})", .{@errorName(e)}) } }
-            else
-                (try shape.beefArg(a, fargs)) orelse return .{ .err = .{ .code = "bad-args", .message = "args.beef: want a BEEF envelope, or a BEEF (bytes, or hex)" } }
-            else
-                return .{ .err = .{ .code = "bad-args", .message = "args.beef: want a BEEF envelope, or a BEEF (bytes, or hex)" } };
-            const got = p.st.ingest(beef) catch |e| switch (e) {
-                error.OutOfMemory => return e,
-                else => return .{ .err = .{ .code = "failed", .message = try std.fmt.allocPrint(a, "ingest: {s}", .{@errorName(e)}) } },
-            };
-            try p.field("txid", try p.hex(got.txid));
-            try p.field("status", .{ .text = @tagName(got.status) });
-            for (got.registered) |t| try p.to_broadcast.append(a, t);
-            // 0.8.0: no watchers. Its status at the ingest is a fact (`<app>/tx/<txid>`, statusEvents), as
-            // every later one is; the caller is answered once, here, when there is a status to answer.
-            p.ingested = got.txid;
-            switch (got.status) {
-                // Proven or rejected in: answered at once.
-                .proven, .rejected => return .{ .ok = try shape.txState(a, &p.st, got.txid) },
-                // 0.12.0: nothing more to answer — its later rejection or proof is a fact.
-                .unproven => return .none,
-            }
-        },
-    }
+    try p.field("outcome", .{ .text = outcome });
+    return httpAnswer(a, 200, .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "txid", .value = try p.hex(t) },
+        .{ .key = "outcome", .value = .{ .text = outcome } },
+    }) });
 }
 
-/// A kernel or in-VM call: `status` / `proof` {txid} → dag-cbor. Reads only.
+fn httpAnswer(a: Allocator, status: u64, body: Value) !Value {
+    return .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "status", .value = .{ .uint = status } },
+        .{ .key = "type", .value = .{ .text = "application/cbor" } },
+        .{ .key = "body", .value = .{ .bytes = try cbor.encode(a, body) } },
+    }) };
+}
+
+/// A call (`kind: "call"`): the checks (`check: true`) and the in-VM `ingest` (from a step).
 fn onCall(a: Allocator, in: Value) !void {
     const name = in.getText("fn") orelse "";
-    const f = shape.Fn.parse(name) orelse return error.UnknownFn;
-    if (f == .ingest) return ingestCall(a, in);
-    const arg = try cbor.decode(a, in.getBytes("arg") orelse return error.BadInput);
-    const txid = (try shape.txidArg(arg)) orelse return error.BadArgs;
-    // The state head of the app named "chain" (a call names no program; the name is the app's identity).
-    const conf = shape.Config{};
+    if (eql(u8, name, "ingest")) return ingestCall(a, in);
+    const arg = in.getBytes("arg") orelse return error.BadInput;
     const s = vm.store();
+    const conf = shape.Config{}; // a call names no program: the app named "chain"
     const state = try vm.head(a, try conf.stateHead(a));
+    if (eql(u8, name, "beef")) {
+        const out = try checks.beef(a, reader(), state, arg);
+        for (out.blocks) |b| try s.putBlock(b.cid, b.bytes);
+        return vm.write(out.answer);
+    }
     const network = if (state) |sc| c.chain.Network.parse((try s.getValue(a, sc)).getText("network") orelse "") orelse .main else .main;
     var st = try loadState(a, s, state, network);
-    if (f == .status) return vm.answer(a, try shape.txState(a, &st, txid));
-    return vm.answer(a, (try shape.proofOf(a, &st, txid)) orelse .null);
+    const v = try cbor.decode(a, arg);
+    if (eql(u8, name, "proof")) {
+        const ev = v.get("event") orelse return vm.write(try checks.rejectBytes(a, .{ .status = 400, .code = "ERR_PROOF", .reason = "chain.proof is an event row's check" }));
+        return vm.write(if (try checks.proof(a, &st, ev)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
+    }
+    if (eql(u8, name, "unspent")) {
+        const pkg = v.get("request") orelse v.get("event") orelse return error.BadInput;
+        return vm.write(if (try checks.unspent(a, &st, s, pkg)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
+    }
+    return error.UnknownFn;
 }
 
-/// `ingest {beef}` as an in-VM call (0.10.0, David 2026-11-09): from a program's step, the chain app
-/// takes the BEEF in as part of that step — every transaction recorded and its state advanced (in
-/// the chain app's own scope), each newly held one subscribed (`outputs`) and given its status
-/// fact, each left unproven broadcast (the event the host carries). Nothing is awaited: the host's
-/// proofs and statuses reach the chain app as they do any transaction it holds (box `chain`,
-/// `chain/status`). Answers the subject's status in the four words (shape.ingestAnswer). A kernel
-/// call (no step) is refused: it writes.
+/// The instance's store as chaindoor reads it: a block not held is null.
+fn reader() chaindoor.check.Reader {
+    const G = struct {
+        var dummy: u8 = 0;
+        fn get(_: *anyopaque, al: Allocator, cid: []const u8) anyerror!?[]u8 {
+            const b = vm.store().get(al, cid) catch return null;
+            return try al.dupe(u8, b);
+        }
+    };
+    return .{ .ctx = &G.dummy, .get = G.get };
+}
+
+/// `ingest {beef}` as an in-VM call (0.10.0, David 2026-11-09; SPEC 6): from a program's step, the
+/// chain app takes the BEEF in as part of that step — every transaction recorded and its state
+/// advanced (in the chain app's own scope), each newly held one subscribed (`outputs`) and given its
+/// status fact, each left unproven broadcast (the event the host carries). An envelope over a pointer
+/// record the driving entry's door.blocks lists (the chain app's own check wrote it, before the
+/// entry) is recorded without proving again; anything else is verified in full (the swap a
+/// validator signed in its step, an envelope from elsewhere). Answers the subject's status in the
+/// four words (shape.ingestAnswer). A kernel call (no step) is refused: it writes.
 fn ingestCall(a: Allocator, in: Value) !void {
     const step = in.get("step") orelse return vm.refuse("ingest writes: call it from a step");
     const s = vm.store();
@@ -556,16 +464,14 @@ fn ingestCall(a: Allocator, in: Value) !void {
     st.now = @intCast(step.getUint("at") orelse in.getUint("now") orelse return error.BadInput);
     const arg = try cbor.decode(a, in.getBytes("arg") orelse return error.BadInput);
     if (arg != .map) return vm.refuse("args: want a map");
-    const beef = if (arg.get("beef")) |env| if (env == .map)
-        c.record.wireOf(a, s, env) catch |e| return vm.refuse(try std.fmt.allocPrint(a, "args.beef: not a BEEF envelope over a pointer record held here ({s})", .{@errorName(e)}))
-    else
-        (try shape.beefArg(a, arg)) orelse return vm.refuse("args.beef: want a BEEF envelope, or a BEEF (bytes, or hex)")
-    else
-        return vm.refuse("args.beef: want a BEEF envelope, or a BEEF (bytes, or hex)");
-    const got = st.ingest(beef) catch |e| switch (e) {
+    const entry: ?Value = if (step.getCid("entry")) |ec| try s.getValue(a, ec) else null;
+    const rec = checks.record(a, &st, s, arg, entry) catch |e| switch (e) {
         error.OutOfMemory => return e,
+        error.BadArgs => return vm.refuse("args.beef: want a BEEF envelope, or a BEEF (bytes, or hex)"),
+        error.BadEnvelope => return vm.refuse("args.beef: not a BEEF envelope over a pointer record held here"),
         else => return vm.refuse(try std.fmt.allocPrint(a, "ingest: {s}", .{@errorName(e)})),
     };
+    const got = rec.got;
     try subscribeAdded(a, &st, conf.app);
     for (try shape.proofEvents(a, &st, conf.app)) |e| _ = try vm.emitEvent(a, e);
     try raise(a, &st, conf.app, try shape.statusEvents(a, &st, conf.app, got.txid));
@@ -573,21 +479,4 @@ fn ingestCall(a: Allocator, in: Value) !void {
     if (state == null or !eql(u8, state.?, new_state)) try vm.advance(head_name, new_state);
     for (got.registered) |t| try vm.broadcast(a, t, (try st.beefOf(t)).?);
     return vm.answer(a, try shape.ingestAnswer(a, &st, conf.app, got.txid));
-}
-
-/// The transactions the thread awaits: the result its last step kept (`awaited`).
-fn awaitedFromTip(a: Allocator, in: Value) ![][32]u8 {
-    const s = vm.store();
-    var out: std.ArrayList([32]u8) = .empty;
-    const tip = try s.getValue(a, in.getCid("tip") orelse return out.items);
-    const kept = tip.getArray("kept") orelse return out.items;
-    if (kept.len == 0 or kept[kept.len - 1] != .cid) return out.items;
-    const res = try s.getValue(a, kept[kept.len - 1].cid);
-    for (res.getArray("awaited") orelse &.{}) |x| if (x == .text) try out.append(a, try c.header.fromHex(x.text));
-    return out.items;
-}
-
-fn contains(xs: []const [32]u8, t: [32]u8) bool {
-    for (xs) |x| if (eql(u8, &x, &t)) return true;
-    return false;
 }

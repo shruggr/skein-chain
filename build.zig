@@ -6,14 +6,15 @@
 //
 //   zig build         → zig-out/bin/chain.wasm
 //   zig build bin     the same, written to bin/chain.wasm (the app tree's module; committed)
-//   zig build test    the app's pure parts (src/shape.zig), natively (the chain state's own tests are
+//   zig build test    the app's pure parts (src/shape.zig, src/checks.zig), natively (the chain state's own tests are
 //                     the SDK's: skein-sdk chain/test.zig; the flow through a kernel is skein's
 //                     kernel-zig/equiv/chain.ts)
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const wasi = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
-    const chain = b.dependency("skein_sdk", .{ .target = wasi, .optimize = .ReleaseSafe }).module("chain");
+    const sdk = b.dependency("skein_sdk", .{ .target = wasi, .optimize = .ReleaseSafe });
+    const chain = sdk.module("chain");
     const exe = b.addExecutable(.{
         .name = "chain",
         .root_module = b.createModule(.{
@@ -21,7 +22,7 @@ pub fn build(b: *std.Build) void {
             .target = wasi,
             .optimize = .ReleaseSafe,
             .strip = true,
-            .imports = &.{.{ .name = "chain", .module = chain }},
+            .imports = &.{ .{ .name = "chain", .module = chain }, .{ .name = "chaindoor", .module = sdk.module("chaindoor") }, .{ .name = "cbor", .module = sdk.module("cbor") } },
         }),
     });
     b.installArtifact(exe);
@@ -30,12 +31,13 @@ pub fn build(b: *std.Build) void {
     b.step("bin", "write the module into the app tree: bin/chain.wasm").dependOn(&bin.step);
 
     const target = b.standardTargetOptions(.{});
-    const native = b.dependency("skein_sdk", .{ .target = target, .optimize = .Debug }).module("chain");
+    const nsdk = b.dependency("skein_sdk", .{ .target = target, .optimize = .Debug });
+    const native = nsdk.module("chain");
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("test.zig"),
         .target = target,
         .optimize = .Debug,
-        .imports = &.{.{ .name = "chain", .module = native }},
+        .imports = &.{ .{ .name = "chain", .module = native }, .{ .name = "chaindoor", .module = nsdk.module("chaindoor") }, .{ .name = "cbor", .module = nsdk.module("cbor") } },
     }) });
     b.step("test", "the app's pure parts, natively").dependOn(&b.addRunArtifact(tests).step);
 }

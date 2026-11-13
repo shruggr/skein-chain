@@ -1,4 +1,4 @@
-# The chain app (0.11.0)
+# The chain app (skein next)
 
 shruggr/skein#78 (decided 2026-10-01, the tracker issue #31: "the chain is
 its own head, owned by a chain module"). **The chain state is global to an
@@ -45,15 +45,11 @@ SDK's `mst`); txids and block hashes in internal byte order.
 transaction is in `unproven` only while `broadcasts` holds its record:
 
 ```
-{kind: "broadcast", txid (hex), subject: <tx CID>, since: ms, path?: bytes, watchers: []}
+{kind: "broadcast", txid (hex), subject: <tx CID>, since: ms}
 ```
 
-`since` is its first broadcast (0.12.0: no `txStatus`, no `accepted` — a record
-written before keeps them, ignored); `path` is a proof that came
-before its header (tried again when headers arrive); `watchers` is empty
-since 0.8.0 (the field is the SDK's record shape; nothing registers a
-watcher: every status is a fact, below). Proven or rejected, the record goes
-(proven, its `proofs` entry links it).
+`since` is its first broadcast. skein next: no `watchers`, no `path` (a proof
+before its header is in `parked`). Proven or rejected, the record goes.
 
 Status is computed from the records: **rejected** (a settlement record),
 **proven** (its proof's block is on the best chain), else **unproven**. A
@@ -98,8 +94,8 @@ of work, the heavier branch replacing ours from the fork point).
 
 **This app never copies a header.** Its state's `headers` and `heights`
 name the host chain record's roots: the host sends a `chain` event,
-`{kind: "chain", root: <host chain record>, height}`, in box `chain` once per
-block, once when the instance is installed and once at each start; the app
+`{kind: "chain", root: <host chain record>, height}` (the event `chain`) once
+per block, and before the instance is handed to anyone (SPEC 8); the app
 points its state at that record (skein-sdk `State.pointAt`). The fork is the
 highest height where this state's chain and the host's agree (walked back
 from this state's tip; an empty state forks at 0). Headers of this state
@@ -120,50 +116,32 @@ instance's first event. The app never loads an image itself. Replay
 resolves the same: the event is a log entry carrying the record's CID, and
 the host chain's blocks are never deleted.
 
-## Its interface
+## Its interface (skein next, SPEC.md section 6)
 
-One box, `chain` (the app's name), taking the host's events (its `event`
-row) and `{fn, args}` from the instance's own apps and the owner (shruggr/skein#79:
-its rows from `$self` and `$owner`, not an open box); and `chain/status`
-(written `"status"`: a manifest's box is relative to the app, shruggr/skein#128),
-the status provider's messages.
+Every BEEF enters through the chain app. The app's rows and functions:
 
-| fn | args | writes | answers |
-|---|---|---|---|
-| `ingest` | `{beef}`: a BEEF pointer record's CID (skein #121), or bytes, or hex | yes | proven in: at once; unproven in: on each state change |
-| `status` | `{txid}` (hex, display order) | no | at once |
-| `proof` | `{txid}` | no | at once |
+| what | where | does |
+|---|---|---|
+| check `chain.beef` | named in another app's row `checks` (the overlay's `/overlay/submit`, `/overlay/sync`, `/overlay/register`) | before the entry, read only: every BEEF the package carries — the request body, a top-level field of a dag-cbor body, an event record's top-level field — proven against `chain/state` (skein-sdk `chaindoor`: SPV, every BUMP's root the header's at its height, every unproven transaction's inputs earlier in the BEEF or held, its scripts run; a txid-only entry only for a transaction held and not rejected). Passed: the transactions, BUMPs, merkle nodes and the pointer record named as the blocks to store (the kernel writes them at COMMIT), the package handed back with each BEEF's bytes replaced by its envelope `{form, beef: <pointer record>, subject?, vout?}`. Refused (400 ERR_BEEF, the verifier's error first: MissingInput, ScriptFailed, UnknownHeader, UnknownTxidOnly, …): nothing stored, nothing logged |
+| recheck `chain.unspent` | named in another app's row `recheck` | at COMMIT, at the tip: no transaction the package's BEEFs bring in (not held, not proven by its BEEF) spends an output a held, non-rejected other one already spends (409 ERR_SPENT `InputSpent: input <txid>.<vout> is already spent by <txid>`); every header a BUMP was checked against still ours at its height (409 ERR_REORGED). A transaction its BEEF proves is never refused: the chain state rejects what it double-spends |
+| check `chain.proof` | the event row `chain/proof` | before the entry: a proof `{kind: "proof", subject \| txid, path}` for a held transaction whose root is our header's at its height. Refused: an early proof (no header there yet: 425 ERR_EARLY_PROOF — the host offers it again after the header), a wrong root or a malformed path (422), a transaction not held (404) |
+| event `chain` | handler `chain.pointer` | the host chain's pointer `{kind: "chain", root, height}`: unsigned and unchecked; this state's headers point at the host chain record (below) |
+| event `chain/proof` | handler `chain.merkle` | the checked proof saved (a header that moved between the check and the step is recorded as the outcome) |
+| request `/chain/rejected` | role `chain.status`, handler `chain.rejected` | the one status resting on someone's word: body dag-cbor `{txid, txStatus}` from the host's status service (its own key holds `chain.status`). Only a rejection word (REJECTED, INVALID, MALFORMED) changes anything; a transaction not held: outcome `unknown`. Answer `{status: 200, body: {txid, outcome}}` |
+| in-VM call `ingest {beef}` | from another app's step | recorded in that step (below) |
 
-`chain.ingest`, `chain.status`, `chain.proof` (docs/APPS.md §4's dotted
-form; the interface is `chain/1`) are the same functions; the answer
-echoes `fn` as sent.
-
-**A BEEF comes in as its pointer record** (shruggr/skein#121). The rows
-that take callers' messages (`chain` from `$self` and from `$owner`) name
-`filter: "beef"`: the kernel's door, before the message's entry is
-written, decodes every BEEF in its body's fields, stores each transaction
-once as its `bitcoin-tx` block and each BUMP as the raw block of its bytes,
-checks every BUMP against the headers in `chain/state`, and puts the
-envelope where the bytes were: `{form, beef: <pointer record CID>, subject?,
-vout?}` (shruggr/skein#146; the pointer record is the BEEF alone) (a bad
-BUMP: the message is a refusal entry and nothing runs). `ingest` reads the
-bytes back with the SDK's `chain.record.wireOf` (the exact bytes) and
-ingests them as below; bytes or hex still work from a caller no door
-stands in front of.
-
-**Ingest a BEEF** (V1, V2, Atomic, Outpoint or Subject; its subject the atomic, outpoint or subject txid, else its
-last transaction). SPV against this instance's chain: every BUMP's root is
-the header's merkle root at its height (an unknown height fails the
-ingest — feed the headers first); every transaction is in its BUMP, or
-has every input's source earlier in the BEEF or held, each input's script
-verified; a txid-only entry must be held. Then every transaction it
-carries is recorded, every proof it carries put; a transaction spending an
-output a proven held one spends is rejected at once (`double-spent`); each
-one left unproven registers its broadcast and is **broadcast** — the
-event `{event: "broadcast", tx: <its CID>, beef: <its Atomic BEEF>}`
-(skein docs/MESSAGES.md), which the host carries to its network — and the
-thread rests awaiting them, with no deadline; after each step it rests
-again on those still unproven.
+**`ingest {beef}`** — the envelope `chain.beef` wrote, or bytes / hex. An envelope over a pointer
+record the driving entry's kernel-written `door.blocks` lists (the chain app's own check wrote it,
+before the entry) is recorded WITHOUT proving again (skein-sdk `State.ingestChecked`: which
+transactions a BUMP proves is the record's `proves`); any other BEEF — the swap a validator signed in
+its step, an envelope over a record the entry does not list — is verified in full (`State.ingest`).
+Then every transaction it carries is recorded, every proof it carries put; a transaction spending an
+output a proven held one spends is rejected at once (`double-spent`); each one left unproven
+registers its broadcast and is **broadcast** — the event `{event: "broadcast", tx: <its CID>, beef:
+<its Atomic BEEF>}`, which the host carries to its network. Nothing is awaited and nobody is answered
+but the caller of the call: `{txid, status, height?, reason?, by?}` in the four words below; a
+refusal is the call's error (`ingest: <ErrorName>`, `args.beef: …`). A kernel call of `ingest` is
+refused (`ingest writes: call it from a step`).
 
 **A status is the latest fact** (0.9.0, David 2026-11-09): a valid proof for a transaction makes it proven and emits `mined`, also when it was rejected before (skein-sdk 0.18.0: the `rejected` map no longer overrides a proof; the settlement record stays, read for its reason).
 
@@ -243,127 +221,31 @@ message (an output with no message yet and no live spender gets none). Nothing
 is posted for transactions held before 0.10.0 (no backfill). Who follows an
 output subscribes to its name (the wallet app); the app posts for every output.
 
-**`ingest` as an in-VM call** (0.10.0, David 2026-11-09): from a program's
-step, `call(<the chain app's program>, "ingest", {beef})` (`chain.ingest` the
-same) takes the BEEF in as part of that step — the app's state advanced in its
-own scope, each newly held transaction subscribed and given its status, each
-left unproven broadcast (the event the host carries); nothing is awaited (the
-host's proofs and statuses reach the app as for any transaction it holds:
-box `chain`, `chain/status`). The answer (dag-cbor on stdout): the subject's
-`{txid, status, height?, reason?, by?}` in the words above; a refusal is the
-call's error (`ingest: <ErrorName>`, `args.beef: …`). A kernel call of `ingest`
-is refused (`ingest writes: call it from a step`). The message form below stays
-while senders use it.
-
-The caller of `ingest` (the message's sender) is answered once, at its
-address, in the box it wrote to, as an app answers (docs/APPS.md §4) — when
-there is a status to answer at the ingest (proven, rejected), or an error:
-
-```
-{fn, request: <the request message's CID>, replyTo: <the same>, result: {txid, tx: <CID>, state, …}}
-{fn, request, replyTo, error: {code, message}}
-```
-
-| state | result also carries |
-|---|---|
-| `proven` | `block` (the header's CID), `height` |
-| `rejected` | `reason`, `settlement` (the settlement record's CID) |
-
-An unproven transaction is not answered (0.12.0): its later statuses are the
-facts. An answer goes out only when the address book reaches the caller;
-either way it is in the log. Errors: `bad-request` (no `fn`), `unknown-fn`,
-`bad-args`, `failed` (`ingest: InvalidBeef`, `RootMismatch`,
-`UnknownHeader`, `ScriptFailed`, `MissingInput`, …; `not proven` for
-`proof`).
-
-**`status {txid}`** → `{txid, state: proven | unproven | rejected | unknown, tx?, block?, height?, broadcast?, reason?, settlement?}`.
-**`proof {txid}`** → `{txid, tx, block, height, depth, position}`: the
-header's CID, its height, and the leaf's place; the merkle nodes are in
-the store under the header's merkle root.
-
-The reads are also a kernel call or an in-VM `call` (`kind: "call"`, `fn`
-`status` / `proof`, `arg` dag-cbor `{txid}`, the answer dag-cbor on stdout;
-they write nothing). `ingest` is an in-VM call from a step (0.10.0, above);
-a kernel call of it is refused: it writes.
-
-**The host's events** (sender-less, self-validating; skein docs/MESSAGES.md):
-
-- `{kind: "chain", root: <the host chain record>, height}` in box `chain` —
-  the host's headers tracker: once per block, once at install and at each
-  start (above);
-- `{kind: "proof", subject: <tx CID>, txid, path, via?, …}` — the
-  broadcaster's proof, or an overlay route's (`via`: its `-proof` gossip,
-  checked against this instance's headers): to the thread awaiting the
-  transaction, else box `chain`.
-
-**The status provider's messages** (box `chain/status`, signed by the provider,
-`subject` the transaction): `{kind: "status", txid, txStatus, …}` — to the
-thread awaiting the transaction, else this app's `status` row. 0.12.0: only
-a rejection (or a `merklePath`, a proof) changes anything; any other status
-is recorded on the step's result and changes nothing. Statuses are optional:
-without a provider a transaction is proven by its proof and rejected by a
-competing proof.
-
 The chain app is the only thing that emits the broadcast event. The
 wallet and the overlay apps (shruggr/skein#79) neither broadcast nor take
-headers, proofs or statuses: they send `ingest` and rest on its facts.
-
-## Where it is going: a reference is a subscription
-
-0.8.0 built the first point below: a status is a fact that every listener
-resting on the transaction's name hears, for the life of the transaction
-(no registration, no watcher, nothing that ends). The rest of the decided
-direction (shruggr/skein#31, "Decided 2026-10-02 (night)") is not built yet:
-
-- A registration lasts for the life of the transaction. Every change of its
-  chain state (proven, rejected, reorged out, conflicted by a proven spend)
-  goes to every registrant, which wakes and reads the chain state again.
-- There is no unwind or replay as an action. Whether a judgement counts is
-  a read of the chain state; a judgement is re-run when the chain state it
-  depended on changes.
-- A rejection by Arcade is not a state of the chain. A parent with no proof
-  is a point of pausing until something changes.
-- Fetching missing ancestors is not this app's: it is a separate monitor
-  tool.
+headers, proofs or statuses: they call `ingest` and follow its facts. The
+host follows `chain/tx/<txid>` for every transaction (it is emitted at intake
+for each one) to know which instances hold an unsettled transaction.
 
 ## The manifest
 
-`etc/app.json` (shruggr/skein#143: routes, no senders):
+`etc/app.json` (skein next: rows with roles, SPEC 3):
 
 ```json
 "programs": {"chain": "bin/chain.wasm"},
 "config":   {"chain": {}},
+"roles":    {"status": "the host's status service: posts a rejection"},
 "routes": [
-  {"transport": "event", "address": "chain", "handler": "chain"},
-  {"address": "chain", "filters": ["kernel.beef"], "handler": "chain"},
-  {"address": "status", "handler": "chain"}
+  {"kind": "event", "name": "chain", "handler": "chain.pointer"},
+  {"kind": "event", "name": "chain/proof", "checks": ["chain.proof"], "handler": "chain.merkle"},
+  {"kind": "request", "path": "/chain/rejected", "role": "chain.status", "handler": "chain.rejected"}
 ]
 ```
-
-- the `event` route at `chain`: the host's events (the host chain's
-  `chain` event, the broadcaster's proof) — specific wiring, never a message;
-- the mailbox route at `chain`: the callers (the instance's own apps by the
-  host's loopback — the wallet, the overlay apps — and root). Open: no
-  role gates its functions; the filter `kernel.beef` decodes an ingest's
-  BEEF at the kernel's door into its pointer record;
-- the mailbox route at `status` (`chain/status`): the status provider's
-  messages.
 
 `config.chain` (read from the app record at every step; the genesis
 defaults where it says nothing): `network` (`main` | `test` | `regtest`;
 else `defaults.walletNetwork`, else `main`).
 
 Its writes are heads under its name (skein's write-scope rule, #77):
-`chain/state`. Wired at boot by a system tree instead (`bin/chain.wasm`
-and its routes), its program is named `chain` and
-the default scope for a program named `chain` (`chain: ["chain/"]`, skein `src/host/genesis.ts`) lets it write the same head.
-
-## Install
-
-```
-skein-host install https://github.com/shruggr/skein-chain --instance <handle> --approve-all
-```
-
-The prompt reads the rows aloud: `row mailbox chain from event → chain`,
-`row mailbox chain from $self → chain`, `row mailbox chain from $owner →
-chain`, `row mailbox chain/status from $status → chain`.
+`chain/state`. The image that installs it grants `chain.status` to the host's
+status service key.

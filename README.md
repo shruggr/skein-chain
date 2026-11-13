@@ -68,28 +68,25 @@ else (a payment) is broadcast by them and held here as spent but unproven;
 its proof may arrive later in a BEEF someone sends. An unproven transaction
 only has to resolve when it is referenced again.
 
-Then, from a program of the same instance (Zig, over the SDK):
+Then, from another app's row (skein next, SPEC 6): name `chain.beef` in its `checks` (and
+`chain.unspent` as its `recheck` where a spend may race), and from its step call the chain app:
 
 ```zig
-// me: the instance's own key (the step input's `self.identity`).
-// body: {fn: "ingest", args: {beef}}. Sent to the instance itself, box "chain"; the thread rests on the message.
-const id = try sk.emit(a, me, "chain", body, null);
-try sk.awaitRecord(id);
+// The envelope chain.beef wrote where the BEEF was (the request body): recorded in this step,
+// without proving again; the answer {txid, status, height?, reason?, by?}.
+const ans = try sk.call(a, chain_program, "ingest", .{ .beef = envelope });
 ```
 
-Each answer is a message `{fn, request, replyTo, result: {txid, tx, state,
-…}}` (or `{…, error: {code, message}}`) that steps the awaiting thread.
-Readers that only need state read `head("chain/state")` and walk it with the
-SDK's `chain.state`.
+Every status of every transaction is the fact `chain/tx/<txid>`. Readers that only need state read
+`head("chain/state")` and walk it with the SDK's `chain.state`.
 
 Configuration is `config.chain` in the manifest: `network` (`main`, `test`,
 `regtest`). Where it says nothing, the genesis default `walletNetwork`
 applies, else `main`. The chain app never rejects a transaction on a clock
 of its own: one it cannot prove stays unproven for as long as it is held.
 
-An instance can also wire it at boot from a system tree: `bin/chain.wasm`
-plus the same three routes; the program named `chain`
-writes `chain/…` (skein `docs/BOOTSTRAP.md`).
+The image grants `chain.status` to the host's status service key (its rejections arrive at
+`/chain/rejected`).
 
 ## Build and test
 

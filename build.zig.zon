@@ -4,10 +4,9 @@
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0xad6167af2233f3db,
     .dependencies = .{
-        .skein_sdk = .{
-            .url = "https://github.com/shruggr/skein-sdk/archive/refs/tags/v0.22.1.tar.gz",
-            .hash = "skein_sdk-0.22.1-YroFBI6NHQB14m4Nxvl8a4KbRUCZCDxyQqjAj7coAtD9",
-        },
+        // skein next (build C): the local skein-sdk worktree (branch `next`), a path dependency for
+        // this build; the URL+hash pin is restored at release time.
+        .skein_sdk = .{ .path = "../wt-skein-sdk-next" },
     },
     .paths = .{
         "build.zig",

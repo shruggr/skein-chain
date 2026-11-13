@@ -1,9 +1,9 @@
 //! The skein calls as the chain program sees them (the preview1 `skein`
 //! imports, skein docs/VM.md), over the chain library's dag-cbor values: the
-//! input, the store as the library's `Store`, heads, the address book,
-//! `emit` (a message, or the broadcast event), `await`, `deadline`, `on`
-//! and `events` (skein 0.5.2 / 0.5.0), and keep-and-print of a result
-//! record. wasm32-wasi only.
+//! input, the store as the library's `Store`, heads, `emit` (a fact, or the
+//! broadcast event), `on` and `events`, and keep-and-print of a result record.
+//! skein next: no messages to a key, no address book, no `await`, no `deadline`.
+//! wasm32-wasi only.
 const std = @import("std");
 const c = @import("chain");
 
@@ -22,8 +22,6 @@ pub const sk = struct {
     pub extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
     pub extern "skein" fn edges(to: [*]const u8, to_len: u32, rel: [*]const u8, rel_len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
-    pub extern "skein" fn deadline(until: i64) i32;
-    pub extern "skein" fn @"await"(cid: [*]const u8, cid_len: u32) i32;
     pub extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     pub extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
@@ -96,31 +94,6 @@ pub fn keep(cid: []const u8) !void {
     if (sk.keep(cid.ptr, @intCast(cid.len)) < 0) return failed();
 }
 
-/// Whether an answer to `key` can go out: the instance itself (`me`: one of its own apps — the
-/// wallet, an overlay — by the host's loopback, shruggr/skein#79), or an entry in the address book
-/// (the head `peers`). Either way the answer is in the log.
-pub fn reachable(a: std.mem.Allocator, key: []const u8, me: ?[]const u8) !bool {
-    if (me) |m| if (std.mem.eql(u8, m, key)) return true;
-    const s = store();
-    const root = (try head(a, "peers")) orelse return false;
-    const list = (try s.getValue(a, root)).getArray("peers") orelse return false;
-    for (list) |x| {
-        const p = try s.getValue(a, x.getCid("peer") orelse continue);
-        if (std.mem.eql(u8, p.getBytes("key") orelse "", key)) return true;
-    }
-    return false;
-}
-
-/// A signed message (#70): `body` to `to` in `box` → the message's CID. Goes out when the step ends.
-pub fn send(a: std.mem.Allocator, to: []const u8, box: []const u8, body: Value) ![]const u8 {
-    const msg = try cbor.encode(a, .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "to", .value = .{ .bytes = to } },
-        .{ .key = "box", .value = .{ .text = box } },
-        .{ .key = "body", .value = .{ .bytes = try cbor.encode(a, body) } },
-    }) });
-    return result(a, sk.emit, .{ msg.ptr, @as(u32, @intCast(msg.len)) });
-}
-
 /// Broadcast a transaction (#65): the event {event: "broadcast", tx: <its CID>, beef: <its Atomic
 /// BEEF>}, addressed to no one — the host's wiring carries it to the network.
 pub fn broadcast(a: std.mem.Allocator, txid: [32]u8, beef: []const u8) !void {
@@ -168,18 +141,13 @@ pub fn refuse(msg: []const u8) error{Refused} {
     return error.Refused;
 }
 
-/// Rest the thread until an event or a message about this record (a transaction's CID) arrives.
-pub fn awaitRecord(cid: []const u8) !void {
-    if (sk.@"await"(cid.ptr, @intCast(cid.len)) < 0) return failed();
-}
-
-/// Wake the thread at `until` (ms) if nothing it awaits arrives first.
-pub fn deadline(until: i64) !void {
-    if (sk.deadline(until) < 0) return failed();
-}
-
 pub fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
+}
+
+/// Bytes on stdout (a check's answer, already dag-cbor).
+pub fn write(bytes: []const u8) !void {
+    try std.Io.File.stdout().writeStreamingAll(io(), bytes);
 }
 
 /// The answer of a call: dag-cbor on stdout.
