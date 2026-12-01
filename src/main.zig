@@ -20,7 +20,8 @@
 //!
 //! Its functions as checks (calls, `check: true`; named in other apps' rows): `beef` (chain.beef:
 //! every BEEF the package carries proven, the blocks named, the package handed back with envelopes),
-//! `proof` (chain.proof), `unspent` (chain.unspent, a recheck at COMMIT). Its in-VM call: `ingest
+//! `validate` (another app's check hands it {beef: bytes} from a field only it knows: the envelope
+//! and the blocks), `proof` (chain.proof), `unspent` (chain.unspent, a recheck at COMMIT). Its in-VM call: `ingest
 //! {beef}` from another app's step — recorded in that step (an envelope over a pointer record the
 //! driving entry's door.blocks lists: without proving again; anything else verified in full), each
 //! transaction left unproven broadcast (an emit), answered {txid, status, height?, reason?, by?}.
@@ -409,8 +410,8 @@ fn onCall(a: Allocator, in: Value) !void {
     const s = vm.store();
     const conf = shape.Config{}; // a call names no program: the app named "chain"
     const state = try vm.head(a, try conf.stateHead(a));
-    if (eql(u8, name, "beef")) {
-        const out = try checks.beef(a, reader(), state, arg);
+    if (eql(u8, name, "beef") or eql(u8, name, "validate")) {
+        const out = if (eql(u8, name, "beef")) try checks.beef(a, reader(), state, arg) else try checks.validate(a, reader(), state, arg);
         for (out.blocks) |b| try s.putBlock(b.cid, b.bytes);
         return vm.write(out.answer);
     }

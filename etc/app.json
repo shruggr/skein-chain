@@ -24,6 +24,16 @@
             "reason?": "string",
             "by?": "string"
           }
+        },
+        "validate": {
+          "writes": false,
+          "args": {
+            "beef": "bytes"
+          },
+          "answer": {
+            "pass?": "map",
+            "reject?": "map"
+          }
         }
       }
     }

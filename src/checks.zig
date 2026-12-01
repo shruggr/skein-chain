@@ -4,6 +4,9 @@
 //!   chain.beef     a row's check, before the entry: every BEEF the package carries proven
 //!                  (skein-sdk chaindoor `check`, over the chain state as committed); passed with
 //!                  the blocks to store and the package rewritten (each BEEF's bytes → its envelope)
+//!   validate       called by another app's check with dag-cbor {beef: bytes} (a BEEF it took from
+//!                  a field only it knows): the same proof (skein-sdk chaindoor `pointerOf`);
+//!                  passed with the envelope and the blocks to store
 //!   chain.proof    an event row's check, before the entry: a merkle proof's root matches a header
 //!                  we hold (`State.checkProof`); an early proof (no header there yet) is refused —
 //!                  the host offers it again after the header arrives
@@ -63,6 +66,32 @@ pub fn beef(a: Allocator, r: chaindoor.check.Reader, state: ?[]const u8, arg_byt
     var m = sdkcbor.MapBuilder.init(a);
     try m.put("pass", pass.value());
     return .{ .answer = try sdkcbor.encode(a, m.value()), .blocks = out.blocks };
+}
+
+// ------------------------------------------------------------ validate
+
+/// `validate`, called by another app's check with dag-cbor {beef: bytes} (the BEEF it took from a
+/// field only it knows): chaindoor's `pointerOf` against the chain state record `state`. Passed:
+/// {pass: {envelope, blocks}}; else {reject: {status: 400, code: "ERR_BEEF", reason}}.
+pub fn validate(a: Allocator, r: chaindoor.check.Reader, state: ?[]const u8, arg_bytes: []const u8) !Beef {
+    const arg = sdkcbor.decode(a, arg_bytes) catch return beefRefused(a, "validate takes dag-cbor {beef: bytes}");
+    const b = sdkcbor.Value.bytesOf(arg.get("beef") orelse .null) orelse return beefRefused(a, "validate takes dag-cbor {beef: bytes}");
+    const got = switch (try chaindoor.check.pointerOf(a, r, state, b)) {
+        .refused => |why| return beefRefused(a, why),
+        .pass => |x| x,
+    };
+    const cids = try a.alloc(sdkcbor.Value, got.blocks.len);
+    for (got.blocks, cids) |x, *y| y.* = sdkcbor.cidv(x.cid);
+    var pass = sdkcbor.MapBuilder.init(a);
+    try pass.put("envelope", got.envelope);
+    try pass.put("blocks", .{ .array = cids });
+    var m = sdkcbor.MapBuilder.init(a);
+    try m.put("pass", pass.value());
+    return .{ .answer = try sdkcbor.encode(a, m.value()), .blocks = got.blocks };
+}
+
+fn beefRefused(a: Allocator, why: []const u8) !Beef {
+    return .{ .answer = try rejectBytes(a, .{ .status = 400, .code = "ERR_BEEF", .reason = why }), .blocks = &.{} };
 }
 
 // ------------------------------------------------------------ chain.proof

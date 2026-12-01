@@ -920,6 +920,47 @@ test "skein next: a BEEF with a missing source refused by chain.beef, nothing na
     try std.testing.expectEqual(before, n.ms.count());
 }
 
+test "skein next: validate {beef} as another app's check calls it — the envelope and the blocks (chain.beef's over the same BEEF); a non-BEEF, a missing source, a bad arg refused 400 ERR_BEEF, nothing named" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var n = try net(a);
+    defer n.ms.deinit();
+    const child = try spendSats(a, &n.fund.tx, 9_000, false);
+    const vArg = struct {
+        fn f(al: std.mem.Allocator, v: sdkcbor.Value) ![]u8 {
+            var m = sdkcbor.MapBuilder.init(al);
+            try m.put("beef", v);
+            return sdkcbor.encode(al, m.value());
+        }
+    }.f;
+    const before = n.ms.count();
+    const refused = struct {
+        fn f(al: std.mem.Allocator, out: checks.Beef, why: []const u8) !void {
+            const r = (try cbor.decode(al, out.answer)).get("reject").?;
+            try std.testing.expectEqual(@as(?u64, 400), r.getUint("status"));
+            try std.testing.expectEqualStrings("ERR_BEEF", r.getText("code").?);
+            try std.testing.expect(std.mem.startsWith(u8, r.getText("reason").?, why));
+            try std.testing.expectEqual(@as(usize, 0), out.blocks.len);
+        }
+    }.f;
+    try refused(a, try checks.validate(a, readerOf(n.ms), n.state, try vArg(a, .{ .bytes = try beefWith(a, n.fund, child, false) })), "MissingInput");
+    try refused(a, try checks.validate(a, readerOf(n.ms), n.state, try vArg(a, .{ .bytes = "{}" })), chaindoor.check.NOT_A_BEEF);
+    try refused(a, try checks.validate(a, readerOf(n.ms), n.state, try vArg(a, sdkcbor.string("beef"))), "validate takes");
+    try std.testing.expectEqual(before, n.ms.count());
+    const b = try beefWith(a, n.fund, child, true);
+    const out = try checks.validate(a, readerOf(n.ms), n.state, try vArg(a, .{ .bytes = b }));
+    const pass = (try cbor.decode(a, out.answer)).get("pass").?;
+    const ck = try checkedOf(a, n.ms, n.state, b);
+    try std.testing.expectEqualSlices(u8, try cbor.encode(a, bodyEnvelope(ck.pkg)), try cbor.encode(a, pass.get("envelope").?));
+    const cids = pass.getArray("blocks").?;
+    try std.testing.expectEqual(ck.blocks.len, cids.len);
+    for (ck.blocks, cids, out.blocks) |x, y, z| {
+        try std.testing.expectEqualSlices(u8, x, y.cid);
+        try std.testing.expectEqualSlices(u8, x, z.cid);
+    }
+}
+
 test "skein next: chain.unspent refuses the second of two transactions spending one output (naming the first); a mined one is never refused; a header moved refuses" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
