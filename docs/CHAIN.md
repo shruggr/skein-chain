@@ -37,6 +37,7 @@ The head `chain/state` (`<app>/state`; the app record is `chain/app`):
 | `unproven` | txid → null | derived: held, neither proven on the best chain nor rejected |
 | `spent` | txid ‖ vout → spending txid | derived: the first held spender that is not rejected |
 | `broadcasts` | txid → broadcast record | the broadcast each unproven transaction has registered |
+| `watchTx` | txid ‖ `<handle>/<callback>` → null | step 1, the node: who watches the transaction (a row per registration's transaction and watcher; never removed); left out of the record while empty, so a state that never watches saves exactly as before |
 
 Keys are bytes ordered bytewise (the kernel's Merkle search trees, the
 SDK's `mst`); txids and block hashes in internal byte order.
@@ -131,13 +132,36 @@ the chain state. The app's rows and functions:
 |---|---|---|
 | check `chain.beef` (door 1) | named in another app's row `checks` (the overlay's `/overlay/submit`, `/overlay/sync`) | before the entry, read only: a request whose WHOLE body is a BEEF, proven against `chain/state` (skein-sdk `chaindoor`: SPV, every BUMP's root the header's at its height, every unproven transaction's inputs earlier in the BEEF or held, its scripts run; a txid-only entry only for a transaction held and not rejected). Passed `{pass: {request, blocks, envelope}}`: the transactions, BUMPs, merkle nodes and the pointer record named as the blocks to store (the kernel writes them at COMMIT), the package handed back with the body replaced by its envelope `{form, beef: <pointer record>, subject?, vout?}`, and that envelope (the kernel keeps it for the chain stage). Refused (400 ERR_BEEF, the verifier's error first: MissingInput, ScriptFailed, UnknownHeader, UnknownTxidOnly, …): nothing stored, nothing logged. A body that is not a BEEF (no field of it is looked into) and an event record are refused |
 | `validate {beef: bytes}` (door 2) | called by another app's check: `call(<the program at chain/app programs.chain>, "validate", <dag-cbor {beef}>)` | the same proof over a BEEF that check took from a field only its app knows (skein-sdk `chaindoor.check.pointerOf`); the blocks put. Answer `{pass: {envelope, blocks}}` or `{reject: {status: 400, code: "ERR_BEEF", reason}}`. The calling check may put the envelope where the BEEF was in its own package; it need not name the blocks (the kernel takes them from this app's answer). An app adds conditions on top; it never substitutes for this |
-| `recheck {envelopes}` | the kernel, at COMMIT, when the arrival carries envelopes (the chain stage; no row names it) | at the tip, read only, before the row's own recheck: refused 409 ERR_SPENT (a transaction an envelope brings in — not held, not proven by its BEEF — spends an output a held, non-rejected other one already spends: `InputSpent: input <txid>.<vout> is already spent by <txid>`), 409 ERR_REORGED (a header a BUMP was checked against no longer ours at its height), 409 ERR_HELD (a transaction named by txid alone no longer held, or now rejected), 409 ERR_CONFLICT (two envelopes of the arrival bring in different transactions spending one output), 500 ERR_UNSPENT (a pointer record or transaction unreadable). A transaction its BEEF proves is never refused: the chain state rejects what it double-spends. `{pass: {}}` otherwise |
+| `recheck {envelopes}` | the kernel, at COMMIT, when the arrival carries envelopes (the chain stage; no row names it) | at the tip, read only, before the row's own recheck: refused 409 ERR_SPENT (a transaction an envelope brings in — not held, not proven by its BEEF — spends an output a held, non-rejected other one already spends: `InputSpent: input <txid>.<vout> is already spent by <txid>`), 409 ERR_REORGED (a header a BUMP was checked against no longer ours at its height), 409 ERR_HELD (a transaction named by txid alone no longer held, or now rejected; step 1, ruled 2026-12-01: an input of a transaction brought in whose source is neither proven by the BEEF nor brought in by it, and is not held here and not rejected — whether the BEEF carries a copy of it or the check read it from held state: `NotHeld: <txid>, the source of an input of <txid>, …`), 409 ERR_CONFLICT (two envelopes of the arrival bring in different transactions spending one output), 500 ERR_UNSPENT (a pointer record or transaction unreadable). A transaction its BEEF proves is never refused: the chain state rejects what it double-spends. `{pass: {}}` otherwise |
 | step `record` | the kernel, processing an entry that carries `door.chain`, before the handler (args `{fn: "record", envelopes}`) | each envelope in order recorded WITHOUT proving again (skein-sdk `State.ingestChecked`: which transactions a BUMP proves is the record's `proves`); then as `ingest` below: subscriptions, the proof and status facts (each envelope's subject's too), `chain/state` saved and advanced, a broadcast per transaction left unproven. Its result record `{kind: "chain-result", op: "record", txids, facts, state}`; the kernel reads no answer. It reads nothing of the entry but its args. A failure stops the instance at that entry |
 | check `chain.proof` | the event row `chain/proof` | before the entry: a proof `{kind: "proof", subject \| txid, path}` for a held transaction whose root is our header's at its height. Refused: an early proof (no header there yet: 425 ERR_EARLY_PROOF — the host offers it again after the header), a wrong root or a malformed path (422), a transaction not held (404) |
 | event `chain` | handler `chain.pointer` | the host chain's pointer `{kind: "chain", root, height}`: unsigned and unchecked; this state's headers point at the host chain record (below) |
 | event `chain/proof` | handler `chain.merkle` | the checked proof saved (a header that moved between the check and the step is recorded as the outcome) |
 | request `/chain/rejected` | role `chain.status`, handler `chain.rejected` | the one status resting on someone's word: body dag-cbor `{txid, txStatus}` from the host's status service (its own key holds `chain.status`). Only a rejection word (REJECTED, INVALID, MALFORMED) changes anything; a transaction not held: outcome `unknown`. Answer `{status: 200, body: {txid, outcome}}` |
 | in-VM call `ingest {beef}` | from another app's step, for a transaction made inside a handler | recorded in that step (below) |
+| request `/chain/register` | step 1, the node: role `anyone`, `service: "chain"` (only the host's chain service reaches it), checks `[chain.beef]`, recheck `chain.registered`, handler `chain.register` | body the BEEF; query `?watcher=<handle>&callback=<event name, percent-encoded>`. The claim is `recheck` above; then `registered`; the entry; the step `record`; then the handler: a `watchTx` row for every transaction of the BEEF (txid-only ones too), parents first; the state saved; when any row is new, ONE watch event (below) to that watcher listing those transactions with their status as it stands. Answer `{status: 200, body: {txids: [<hex>, …]}}` (every transaction, parents first); result record `{kind: "chain-result", op: "register", watcher, txids, watched, state}` |
+| recheck `chain.registered` | the register row's recheck, at COMMIT after `recheck` | 400 ERR_WATCHER: no `watcher` or `callback`, an empty handle or one with `/`, a space or NUL, a callback that is not an event name; 409 ERR_KNOWN: every transaction of the BEEF held, watched by this watcher, and none it proves held unproven or rejected — the registration would change nothing; 500 ERR_UNSPENT: the envelope or its pointer record unreadable. `{pass: {}}` otherwise |
+
+**The watch event** (step 1, the node). After any step that raises status facts (`chain/tx/<txid>`) has
+saved its state — the record step, the pointer/merkle/rejected handlers, the `parents`, `children`,
+`block` and `proof` subscription steps, `ingest` — each watcher of a transaction among those facts is
+told in ONE fact `chain/watch/<handle>/<callback>` (the kernel adds `kind: "event"`, `app: "chain"`):
+
+```
+{event: "chain/watch/<handle>/<callback>", kind: "event", app: "chain",
+ watcher: "<handle>", callback: "<callback event name>",
+ node: <the chain/state record this step saved>,
+ headers: <the root of that state's height → header map> | null,
+ changes: [{txid: "<hex>", tx: <bitcoin-tx CID>, status: "pending" | "seen" | "mined" | "rejected",
+            height?, block?: "<hex>", offset?,     (mined)
+            reason?, by?: "<hex>"}],               (rejected; seen: reason "reorged")
+ blocks: [<every change's tx, once>]}
+```
+
+Changes in the order raised; watchers in the order they first appear. The record step re-raises each
+subject's status as it stands; that restatement is told only when it differs from the latest
+`chain/tx/<txid>` fact (status, height, reason, cause). The register handler's event lists the
+transactions the watcher newly watches, parents first.
 
 **`ingest {beef}`** — bytes, hex, or an envelope (its bytes read back). For a transaction made inside a
 handler (the swap a validator signed in its step); an arrival's BEEF is not handed here — the chain
@@ -247,7 +271,9 @@ for each one) to know which instances hold an unsettled transaction.
 "routes": [
   {"kind": "event", "name": "chain", "handler": "chain.pointer"},
   {"kind": "event", "name": "chain/proof", "checks": ["chain.proof"], "handler": "chain.merkle"},
-  {"kind": "request", "path": "/chain/rejected", "role": "chain.status", "handler": "chain.rejected"}
+  {"kind": "request", "path": "/chain/rejected", "role": "chain.status", "handler": "chain.rejected"},
+  {"kind": "request", "path": "/chain/register", "role": "anyone", "service": "chain",
+   "checks": ["chain.beef"], "recheck": "chain.registered", "handler": "chain.register"}
 ]
 ```
 

@@ -1166,7 +1166,7 @@ test "skein next: chain.proof — an early proof (no header yet) refused 425; a 
     try std.testing.expectEqual(c.state.Status.unproven, try st.status(child.txid));
 }
 
-test "skein next: the manifest — a rejection only on its row (/chain/rejected, role chain.status); the pointer event unchecked, the proof event checked; no row of the old forms" {
+test "skein next: the manifest — a rejection only on its row (/chain/rejected, role chain.status); the pointer event unchecked, the proof event checked; no row of the old forms; only the register row names a recheck or a service" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1192,9 +1192,402 @@ test "skein next: the manifest — a rejection only on its row (/chain/rejected,
     }
     try std.testing.expectEqual(@as(usize, 1), rejected);
     try std.testing.expect(m.object.get("roles").?.object.get("status") != null);
-    // The chain stage (2026-11-30): provides `validate` (door 2) beside `ingest`; no row names a recheck.
+    // The chain stage (2026-11-30): provides `validate` (door 2) beside `ingest`. Step 1 (WP-C1): the one
+    // row naming a recheck, and the one naming a service, is the node's register row.
     const fns = m.object.get("provides").?.array.items[0].object.get("functions").?.object;
     try std.testing.expect(fns.get("validate") != null and fns.get("ingest") != null);
     try std.testing.expectEqual(false, fns.get("validate").?.object.get("writes").?.bool);
-    for (rows) |r| try std.testing.expect(r.object.get("recheck") == null);
+    for (rows) |r| {
+        const is_register = std.mem.eql(u8, r.object.get("handler").?.string, "chain.register");
+        try std.testing.expectEqual(is_register, r.object.get("recheck") != null);
+        try std.testing.expectEqual(is_register, r.object.get("service") != null);
+    }
+}
+
+// ------------------------------------------------------------ step 1 (WP-C1): the chain app as the node
+
+/// What a row's recheck gets over the package chain.beef handed back ({request, row, method, path,
+/// query, headers, body: <the envelope>}), the register request's query in it.
+fn regArg(a: std.mem.Allocator, query: []const u8, pkg: Value) !Value {
+    return .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "request", .value = pkg },
+        .{ .key = "row", .value = .{ .map = &.{} } },
+        .{ .key = "method", .value = .{ .text = "POST" } },
+        .{ .key = "path", .value = .{ .text = "/chain/register" } },
+        .{ .key = "query", .value = .{ .text = query } },
+        .{ .key = "headers", .value = .{ .map = &.{} } },
+        .{ .key = "body", .value = bodyEnvelope(pkg) },
+    }) };
+}
+
+const W_QUERY = "?watcher=ov&callback=overlay%2Fchain";
+const W_ID = "ov/overlay/chain";
+const W2_QUERY = "?watcher=ov2&callback=overlay/chain";
+const W2_ID = "ov2/overlay/chain";
+
+/// One node commit of a register arrival, as the kernel runs it: the claim (`recheck`) and the row's
+/// recheck (`registered`) at the tip, both passing; the record step (recorded, its facts raised, the
+/// state saved, its fan-out); then the handler, a step of its own (watch rows, the state saved, its
+/// one event). `ix` stands in for the event index (the latest fact per name), updated as the kernel's.
+const Commit = struct {
+    got: []const c.state.Ingested,
+    raised: []const Value,
+    record_events: []const Value,
+    reg: checks.Registered,
+    reg_event: ?Value,
+    state: []const u8,
+};
+
+fn commitReg(a: std.mem.Allocator, ms: *c.store.MemStore, tip: []const u8, ck: Checked, query: []const u8, ix: *Index) !Commit {
+    var st = try c.state.State.load(a, ms.store(), tip, .regtest);
+    st.now = 7;
+    const envs = try slotOf(a, &.{ck.env});
+    if (try checks.recheck(a, &st, ms.store(), envs)) |r| {
+        std.debug.print("recheck refused: {s}\n", .{r.reason});
+        return error.Refused;
+    }
+    if (try checks.registered(a, &st, ms.store(), try regArg(a, query, ck.pkg))) |r| {
+        std.debug.print("registered refused: {s}\n", .{r.reason});
+        return error.Refused;
+    }
+    const got = try checks.recordStage(a, &st, envs);
+    const subjects = try a.alloc([32]u8, got.len);
+    for (got, subjects) |g, *t| t.* = g.txid;
+    const f = try shape.recordFacts(a, &st, "chain", subjects, ix.reader());
+    const s1 = try st.save();
+    const rev = try shape.watchEvents(a, &st, "chain", s1, st.map("headers").root, f.told);
+    for (f.raised) |x| try ix.latest.put(x.getText("event").?, x);
+    var st2 = try c.state.State.load(a, ms.store(), s1, .regtest);
+    const w = (try checks.watcherOf(a, query)).ok;
+    const reg = try checks.register(a, &st2, ms.store(), ck.env, w.id);
+    const s2 = try st2.save();
+    const ev = try shape.watchEvent(a, &st2, "chain", w.id, s2, st2.map("headers").root, reg.new);
+    return .{ .got = got, .raised = f.raised, .record_events = rev, .reg = reg, .reg_event = ev, .state = s2 };
+}
+
+/// A watch event's change for `txid` at index `i`: its txid, tx CID and status.
+fn expectChange(ev: Value, i: usize, txid: [32]u8, status: []const u8) !Value {
+    const ch = ev.getArray("changes").?[i];
+    try std.testing.expectEqualStrings(&c.header.toHex(txid), ch.getText("txid").?);
+    try std.testing.expectEqualSlices(u8, &c.store.hashCid(.tx, txid), ch.getCid("tx").?);
+    try std.testing.expectEqualStrings(status, ch.getText("status").?);
+    return ch;
+}
+
+/// The event for watcher `id` among `evs` (at most one), or null.
+fn eventFor(evs: []const Value, id: []const u8) !?Value {
+    var found: ?Value = null;
+    for (evs) |e| {
+        const name = e.getText("event").?;
+        if (!std.mem.eql(u8, name["chain/watch/".len..], id)) continue;
+        try std.testing.expect(found == null);
+        found = e;
+    }
+    return found;
+}
+
+/// F (the funding, mined at 1), t1 spends F, t2 spends t1; the BEEF {F, t1, t2} (Atomic for t2), checked
+/// by chain.beef against the chain state at 1.
+const World = struct { n: Net, t1: Tx, t2: Tx, beef: []const u8, ck: Checked };
+
+fn world(a: std.mem.Allocator) !World {
+    const n = try net(a);
+    const t1 = try spendSats(a, &n.fund.tx, 9_000, false);
+    const t2 = try spendSats(a, &t1.tx, 8_000, false);
+    const beef = try beefOver(a, n.fund, null, 0, &.{ t1, t2 });
+    return .{ .n = n, .t1 = t1, .t2 = t2, .beef = beef, .ck = try checkedOf(a, n.ms, n.state, beef) };
+}
+
+test "step 1 node: register one BEEF (F mined, t1, t2) for W — proven once, recorded once, broadcasts for t1 and t2, watch rows for all three, ONE event to W listing them parents first with their statuses, its blocks, the node state and headers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls0 = c.spv.calls;
+    var w = try world(a);
+    defer w.n.ms.deinit();
+    try std.testing.expectEqual(calls0 + 1, c.spv.calls);
+    var ix = Index{ .latest = std.StringHashMap(Value).init(a) };
+    const k = try commitReg(a, w.n.ms, w.n.state, w.ck, W_QUERY, &ix);
+    try std.testing.expectEqual(calls0 + 1, c.spv.calls); // recorded without proving again
+    try std.testing.expectEqual(@as(usize, 1), k.got.len);
+    try std.testing.expectEqual(@as(usize, 2), k.got[0].registered.len); // the broadcasts
+    try std.testing.expectEqualSlices(u8, &w.t1.txid, &k.got[0].registered[0]);
+    try std.testing.expectEqualSlices(u8, &w.t2.txid, &k.got[0].registered[1]);
+    try std.testing.expectEqual(@as(usize, 0), k.record_events.len); // nobody watched before
+    try std.testing.expectEqual(@as(usize, 3), k.reg.txids.len);
+    try std.testing.expectEqual(@as(usize, 3), k.reg.new.len);
+    var st = try c.state.State.load(a, w.n.ms.store(), k.state, .regtest);
+    for ([_][32]u8{ w.n.fund.txid, w.t1.txid, w.t2.txid }) |t| try std.testing.expect(try st.watches(t, W_ID));
+    const ev = k.reg_event.?;
+    try std.testing.expectEqualStrings("chain/watch/ov/overlay/chain", ev.getText("event").?);
+    try std.testing.expectEqualStrings("ov", ev.getText("watcher").?);
+    try std.testing.expectEqualStrings("overlay/chain", ev.getText("callback").?);
+    try std.testing.expectEqualSlices(u8, k.state, ev.getCid("node").?);
+    try std.testing.expectEqualSlices(u8, st.map("headers").root.?, ev.getCid("headers").?);
+    try std.testing.expect(ev.get("kind") == null and ev.get("app") == null); // the kernel's to set
+    try std.testing.expectEqual(@as(usize, 3), ev.getArray("changes").?.len);
+    const f = try expectChange(ev, 0, w.n.fund.txid, "mined");
+    try std.testing.expectEqual(@as(?u64, 1), f.getUint("height"));
+    try std.testing.expectEqualStrings(&c.header.toHex(c.header.hash(&w.n.h1)), f.getText("block").?);
+    try std.testing.expectEqual(@as(?u64, 0), f.getUint("offset"));
+    const p1 = try expectChange(ev, 1, w.t1.txid, "pending");
+    try std.testing.expect(p1.get("height") == null and p1.get("block") == null and p1.get("offset") == null);
+    _ = try expectChange(ev, 2, w.t2.txid, "pending");
+    const blocks = ev.getArray("blocks").?;
+    try std.testing.expectEqual(@as(usize, 3), blocks.len);
+    for (ev.getArray("changes").?, blocks) |ch, b| try std.testing.expectEqualSlices(u8, ch.getCid("tx").?, b.cid);
+    for (blocks) |b| try std.testing.expect(w.n.ms.store().tryGet(a, b.cid) != null); // in the node's store
+}
+
+test "step 1 node: the claim lost — t2' spending t1's output, checked before t2 was recorded, refused 409 ERR_SPENT at the tip (naming t2); nothing written, no rows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try world(a);
+    defer w.n.ms.deinit();
+    const t2b = try spendSats(a, &w.t1.tx, 7_000, false);
+    const ckb = try checkedOf(a, w.n.ms, w.n.state, try beefOver(a, w.n.fund, null, 0, &.{ w.t1, t2b }));
+    var ix = Index{ .latest = std.StringHashMap(Value).init(a) };
+    const k = try commitReg(a, w.n.ms, w.n.state, w.ck, W_QUERY, &ix);
+    var st = try c.state.State.load(a, w.n.ms.store(), k.state, .regtest);
+    const r = (try checks.recheck(a, &st, w.n.ms.store(), try slotOf(a, &.{ckb.env}))).?;
+    try std.testing.expectEqual(@as(u16, 409), r.status);
+    try std.testing.expectEqualStrings("ERR_SPENT", r.code);
+    try std.testing.expect(std.mem.indexOf(u8, r.reason, &c.header.toHex(w.t2.txid)) != null);
+    try std.testing.expect(!(try st.holds(t2b.txid)));
+    try std.testing.expect(!(try st.watches(t2b.txid, W2_ID)));
+    try std.testing.expectEqualStrings(k.state, try st.save());
+}
+
+test "step 1 node: the claim's sources (ruled 2026-12-01) — a parent read from held state, rejected between check and commit: 409 ERR_HELD; the same when the BEEF carries a copy of it; a parent the BEEF proves is not affected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try world(a);
+    defer w.n.ms.deinit();
+    var ix = Index{ .latest = std.StringHashMap(Value).init(a) };
+    const k = try commitReg(a, w.n.ms, w.n.state, w.ck, W_QUERY, &ix);
+    const t3 = try spendSats(a, &w.t2.tx, 7_000, false);
+    // t3 alone (t2 read from held state) and t3 with a copy of its ancestry: both pass the check.
+    const alone = try checkedOf(a, w.n.ms, k.state, try beefWith(a, w.n.fund, t3, false));
+    const carried = try checkedOf(a, w.n.ms, k.state, try beefOver(a, w.n.fund, null, 0, &.{ w.t1, w.t2, t3 }));
+    var live = try c.state.State.load(a, w.n.ms.store(), k.state, .regtest);
+    try std.testing.expect((try checks.recheck(a, &live, w.n.ms.store(), try slotOf(a, &.{alone.env}))) == null);
+    try std.testing.expect((try checks.recheck(a, &live, w.n.ms.store(), try slotOf(a, &.{carried.env}))) == null);
+    // t2 rejected before the commit.
+    var st = try c.state.State.load(a, w.n.ms.store(), k.state, .regtest);
+    _ = try st.applyStatus(w.t2.txid, "REJECTED", null);
+    for ([_]Checked{ alone, carried }) |ck| {
+        const r = (try checks.recheck(a, &st, w.n.ms.store(), try slotOf(a, &.{ck.env}))).?;
+        try std.testing.expectEqual(@as(u16, 409), r.status);
+        try std.testing.expectEqualStrings("ERR_HELD", r.code);
+        try std.testing.expect(std.mem.startsWith(u8, r.reason, "NotHeld: " ++ c.header.toHex(w.t2.txid)));
+    }
+    // t2 proven by the BEEF (mined at 2): its rejection does not refuse t3 — a proof stands on its own.
+    var sh = try c.state.State.load(a, w.n.ms.store(), k.state, .regtest);
+    _ = try sh.addHeaders(&.{&mine(c.header.hash(&w.n.h1), w.t2.txid, 1_700_001_200)});
+    const tip2 = try sh.save();
+    const proven = try checkedOf(a, w.n.ms, tip2, try beefOver(a, w.n.fund, w.t2, 2, &.{t3}));
+    var st2 = try c.state.State.load(a, w.n.ms.store(), tip2, .regtest);
+    _ = try st2.applyStatus(w.t2.txid, "REJECTED", null);
+    try std.testing.expect((try checks.recheck(a, &st2, w.n.ms.store(), try slotOf(a, &.{proven.env}))) == null);
+}
+
+test "step 1 node: a second watcher W2 for the same BEEF — nothing recorded, no broadcast, W2's rows, ONE event to W2 only; the same registration again 409 ERR_KNOWN, nothing written; the same BEEF with t2's BUMP — let in, W and W2 hear mined, no row added" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try world(a);
+    defer w.n.ms.deinit();
+    var ix = Index{ .latest = std.StringHashMap(Value).init(a) };
+    const k1 = try commitReg(a, w.n.ms, w.n.state, w.ck, W_QUERY, &ix);
+    // W2, the same BEEF, checked at the tip.
+    const ck2 = try checkedOf(a, w.n.ms, k1.state, w.beef);
+    const k2 = try commitReg(a, w.n.ms, k1.state, ck2, W2_QUERY, &ix);
+    try std.testing.expectEqual(@as(usize, 0), k2.got[0].registered.len);
+    try std.testing.expectEqual(@as(usize, 1), k2.raised.len); // the subject restated (a fact, as before)
+    try expectFact(k2.raised[0], w.t2.txid, "pending", null);
+    try std.testing.expectEqual(@as(usize, 0), k2.record_events.len); // it changed nothing: W hears nothing
+    try std.testing.expectEqual(@as(usize, 3), k2.reg.new.len);
+    const e2 = k2.reg_event.?;
+    try std.testing.expectEqualStrings("chain/watch/ov2/overlay/chain", e2.getText("event").?);
+    _ = try expectChange(e2, 0, w.n.fund.txid, "mined");
+    _ = try expectChange(e2, 1, w.t1.txid, "pending");
+    _ = try expectChange(e2, 2, w.t2.txid, "pending");
+
+    // W again: ERR_KNOWN at the row's recheck (the claim passes); nothing written.
+    const ck3 = try checkedOf(a, w.n.ms, k2.state, w.beef);
+    var st = try c.state.State.load(a, w.n.ms.store(), k2.state, .regtest);
+    try std.testing.expect((try checks.recheck(a, &st, w.n.ms.store(), try slotOf(a, &.{ck3.env}))) == null);
+    const known = (try checks.registered(a, &st, w.n.ms.store(), try regArg(a, W_QUERY, ck3.pkg))).?;
+    try std.testing.expectEqual(@as(u16, 409), known.status);
+    try std.testing.expectEqualStrings("ERR_KNOWN", known.code);
+    try std.testing.expectEqualStrings(k2.state, try st.save());
+
+    // The same BEEF with t2's BUMP (a header at 2): it proves what the node holds unproven — let in.
+    var sh = try c.state.State.load(a, w.n.ms.store(), k2.state, .regtest);
+    const h2 = mine(c.header.hash(&w.n.h1), w.t2.txid, 1_700_001_200);
+    _ = try sh.addHeaders(&.{&h2});
+    const tip = try sh.save();
+    const bumps = try a.dupe(c.bsvz.spv.MerklePath, &.{ try c.bsvz.spv.MerklePath.parse(a, try soloPath(a, 1, w.n.fund.txid)), try c.bsvz.spv.MerklePath.parse(a, try soloPath(a, 2, w.t2.txid)) });
+    const proved = try c.beef.serialize(a, .{ .version = c.beef.V2, .atomic = w.t2.txid, .bumps = bumps, .entries = try a.dupe(c.beef.Entry, &.{
+        .{ .txid = w.n.fund.txid, .format = .raw_with_bump, .bump = 0, .raw = w.n.fund.raw, .tx = w.n.fund.tx },
+        .{ .txid = w.t1.txid, .format = .raw, .raw = w.t1.raw, .tx = w.t1.tx },
+        .{ .txid = w.t2.txid, .format = .raw_with_bump, .bump = 1, .raw = w.t2.raw, .tx = w.t2.tx },
+    }) });
+    const ck4 = try checkedOf(a, w.n.ms, tip, proved);
+    const k4 = try commitReg(a, w.n.ms, tip, ck4, W_QUERY, &ix);
+    try std.testing.expectEqual(@as(usize, 0), k4.reg.new.len);
+    try std.testing.expect(k4.reg_event == null);
+    try std.testing.expectEqual(@as(usize, 2), k4.record_events.len); // W and W2 watch t2
+    for ([_][]const u8{ W_ID, W2_ID }) |id| {
+        const e = (try eventFor(k4.record_events, id)).?;
+        try std.testing.expectEqual(@as(usize, 1), e.getArray("changes").?.len);
+        const m = try expectChange(e, 0, w.t2.txid, "mined");
+        try std.testing.expectEqual(@as(?u64, 2), m.getUint("height"));
+        try std.testing.expectEqualStrings(&c.header.toHex(c.header.hash(&h2)), m.getText("block").?);
+        try std.testing.expectEqual(@as(?u64, 0), m.getUint("offset"));
+    }
+}
+
+test "step 1 node: the subscription steps tell the watchers — a proof (W hears mined, a watcher of another transaction nothing), a reorg (seen, reorged), a rejection and its input-rejected cascade (each transaction's own watchers)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try world(a);
+    defer w.n.ms.deinit();
+    var ix = Index{ .latest = std.StringHashMap(Value).init(a) };
+    const k = try commitReg(a, w.n.ms, w.n.state, w.ck, W_QUERY, &ix);
+    // V watches t1 alone (its own registration of t1's BEEF).
+    const ckv = try checkedOf(a, w.n.ms, k.state, try beefOver(a, w.n.fund, null, 0, &.{w.t1}));
+    const kv = try commitReg(a, w.n.ms, k.state, ckv, "?watcher=v&callback=c", &ix);
+    try std.testing.expectEqual(@as(usize, 2), kv.reg.new.len); // F, t1
+
+    // The cascade: t1 rejected (the /chain/rejected step), then t1's fact steps `parents`.
+    var sr = try c.state.State.load(a, w.n.ms.store(), kv.state, .regtest);
+    _ = try sr.applyStatus(w.t1.txid, "REJECTED", null);
+    const fr = try shape.statusEvents(a, &sr, "chain", null);
+    const s_r = try sr.save();
+    const er = try shape.watchEvents(a, &sr, "chain", s_r, sr.map("headers").root, fr);
+    try std.testing.expectEqual(@as(usize, 2), er.len); // W and V watch t1
+    for ([_][]const u8{ W_ID, "v/c" }) |id| _ = try expectChange((try eventFor(er, id)).?, 0, w.t1.txid, "rejected");
+    var sp = try c.state.State.load(a, w.n.ms.store(), s_r, .regtest);
+    const fp = try shape.parentFacts(a, &sp, "chain", w.t1.txid);
+    const ep = try shape.watchEvents(a, &sp, "chain", try sp.save(), sp.map("headers").root, fp);
+    try std.testing.expectEqual(@as(usize, 1), ep.len); // t2's watcher only
+    const c2 = try expectChange((try eventFor(ep, W_ID)).?, 0, w.t2.txid, "rejected");
+    try std.testing.expectEqualStrings("input-rejected", c2.getText("reason").?);
+    try std.testing.expectEqualStrings(&c.header.toHex(w.t1.txid), c2.getText("by").?);
+
+    // A proof of t2 at 2 (the merkle step, then t2's `proof` step): W hears mined; V (t1, F) nothing.
+    var sm = try c.state.State.load(a, w.n.ms.store(), k.state, .regtest);
+    const h2 = mine(c.header.hash(&w.n.h1), w.t2.txid, 1_700_001_200);
+    _ = try sm.addHeaders(&.{&h2});
+    _ = try sm.applyStatus(w.t2.txid, "MINED", try soloPath(a, 2, w.t2.txid));
+    const s_m = try sm.save();
+    var sq = try c.state.State.load(a, w.n.ms.store(), s_m, .regtest);
+    const fq = try shape.provenFacts(a, &sq, "chain", w.t2.txid, ix.reader());
+    const eq = try shape.watchEvents(a, &sq, "chain", try sq.save(), sq.map("headers").root, fq);
+    try std.testing.expectEqual(@as(usize, 1), eq.len);
+    const m = try expectChange((try eventFor(eq, W_ID)).?, 0, w.t2.txid, "mined");
+    try std.testing.expectEqual(@as(?u64, 2), m.getUint("height"));
+    for (fq) |f| try ix.latest.put(f.getText("event").?, f);
+
+    // A reorg: block 2 replaced — t2's block step: seen, reorged, to W.
+    const s_q = try sq.save();
+    var so = try c.state.State.load(a, w.n.ms.store(), s_q, .regtest);
+    const alt2 = mine(c.header.hash(&w.n.h1), .{3} ** 32, 1_700_001_201);
+    const alt3 = mine(c.header.hash(&alt2), .{4} ** 32, 1_700_001_202);
+    _ = try so.addHeaders(&.{ &alt2, &alt3 });
+    const fo = try shape.blockFacts(a, &so, "chain", c.header.hash(&h2), 2, ix.reader());
+    const s_o = try so.save();
+    const eo = try shape.watchEvents(a, &so, "chain", s_o, so.map("headers").root, fo);
+    const seen = try expectChange((try eventFor(eo, W_ID)).?, 0, w.t2.txid, "seen");
+    try std.testing.expectEqualStrings("reorged", seen.getText("reason").?);
+    try std.testing.expectEqualSlices(u8, s_o, (try eventFor(eo, W_ID)).?.getCid("node").?);
+    try std.testing.expectEqualSlices(u8, so.map("headers").root.?, (try eventFor(eo, W_ID)).?.getCid("headers").?);
+    try std.testing.expect((try eventFor(eo, "v/c")) == null);
+}
+
+test "step 1 node: one fan-out — ONE event per watcher, its changes in raise order (a transaction twice when raised twice), its blocks once each; watchers in the order they first appear" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var st = try c.state.State.load(a, ms.store(), null, .regtest);
+    const t1: [32]u8 = .{1} ** 32;
+    const t2: [32]u8 = .{2} ** 32;
+    const t9: [32]u8 = .{9} ** 32;
+    _ = try st.addWatchTx(t2, "z/cb");
+    _ = try st.addWatchTx(t1, "a/cb");
+    _ = try st.addWatchTx(t1, "z/cb");
+    const facts = [_]Value{
+        try shape.statusEvent(a, "chain", t2, "pending", null, null, null),
+        try shape.statusEvent(a, "chain", t9, "pending", null, null, null), // watched by no one
+        try shape.statusEvent(a, "chain", t1, "pending", null, null, null),
+        try shape.statusEvent(a, "chain", t2, "rejected", null, "REJECTED", null),
+        .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "event", .value = .{ .text = try shape.outputName(a, "chain", t1, 0) } }}) }, // not a status fact
+    };
+    const node = try st.save();
+    const evs = try shape.watchEvents(a, &st, "chain", node, null, &facts);
+    try std.testing.expectEqual(@as(usize, 2), evs.len);
+    try std.testing.expectEqualStrings("chain/watch/z/cb", evs[0].getText("event").?); // first to appear
+    try std.testing.expectEqualStrings("chain/watch/a/cb", evs[1].getText("event").?);
+    try std.testing.expectEqual(@as(usize, 3), evs[0].getArray("changes").?.len);
+    _ = try expectChange(evs[0], 0, t2, "pending");
+    _ = try expectChange(evs[0], 1, t1, "pending");
+    try std.testing.expectEqualStrings("REJECTED", (try expectChange(evs[0], 2, t2, "rejected")).getText("reason").?);
+    const b0 = evs[0].getArray("blocks").?;
+    try std.testing.expectEqual(@as(usize, 2), b0.len);
+    try std.testing.expectEqualSlices(u8, &c.store.hashCid(.tx, t2), b0[0].cid);
+    try std.testing.expectEqualSlices(u8, &c.store.hashCid(.tx, t1), b0[1].cid);
+    try std.testing.expectEqual(@as(usize, 1), evs[1].getArray("changes").?.len);
+    try std.testing.expect(evs[1].get("headers").? == .null);
+    try std.testing.expectEqualStrings("a", evs[1].getText("watcher").?);
+    try std.testing.expectEqualStrings("cb", evs[1].getText("callback").?);
+    try std.testing.expectEqual(@as(usize, 0), (try shape.watchEvents(a, &st, "chain", node, null, &.{})).len);
+}
+
+test "step 1 node: the watcher a register query names — decoded, split at the first '/'; missing or malformed: 400 ERR_WATCHER from the row's recheck" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ok = (try checks.watcherOf(a, W_QUERY)).ok;
+    try std.testing.expectEqualStrings("ov", ok.handle);
+    try std.testing.expectEqualStrings("overlay/chain", ok.callback);
+    try std.testing.expectEqualStrings(W_ID, ok.id);
+    try std.testing.expectEqualStrings(W2_ID, (try checks.watcherOf(a, W2_QUERY)).ok.id);
+    try std.testing.expectEqualStrings("abc_0/x", (try checks.watcherOf(a, "callback=x&watcher=abc_0")).ok.id);
+    var w = try world(a);
+    defer w.n.ms.deinit();
+    var st = try c.state.State.load(a, w.n.ms.store(), w.n.state, .regtest);
+    for ([_][]const u8{ "", "?callback=overlay/chain", "?watcher=ov", "?watcher=&callback=x", "?watcher=a%2Fb&callback=x", "?watcher=a+b&callback=x", "?watcher=ov&callback=overlay//chain", "?watcher=ov&callback=", "?watcher=ov&callback=%2Fx" }) |q| {
+        try std.testing.expect(try checks.watcherOf(a, q) == .bad);
+        const r = (try checks.registered(a, &st, w.n.ms.store(), try regArg(a, q, w.ck.pkg))).?;
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expectEqualStrings("ERR_WATCHER", r.code);
+    }
+}
+
+test "step 1 node: the register row — exactly as the contract (A4 (a))" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
+    var found: usize = 0;
+    for (m.object.get("routes").?.array.items) |r| {
+        const o = r.object;
+        if (!std.mem.eql(u8, o.get("handler").?.string, "chain.register")) continue;
+        found += 1;
+        try std.testing.expectEqual(@as(usize, 7), o.count());
+        try std.testing.expectEqualStrings("request", o.get("kind").?.string);
+        try std.testing.expectEqualStrings("/chain/register", o.get("path").?.string);
+        try std.testing.expectEqualStrings("anyone", o.get("role").?.string);
+        try std.testing.expectEqualStrings("chain", o.get("service").?.string);
+        try std.testing.expectEqual(@as(usize, 1), o.get("checks").?.array.items.len);
+        try std.testing.expectEqualStrings("chain.beef", o.get("checks").?.array.items[0].string);
+        try std.testing.expectEqualStrings("chain.registered", o.get("recheck").?.string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), found);
 }

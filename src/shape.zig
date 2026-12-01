@@ -239,6 +239,139 @@ pub fn ingestAnswer(a: Allocator, st: *State, app: []const u8, txid: [32]u8) !Va
     return .{ .map = es.items };
 }
 
+/// The record step's facts (the chain stage, main.zig `onRecord`). `raised`: every status this step came
+/// to (`statusEvents`), then each recorded subject's status as it stands, also when it was held before
+/// (as `ingest` answers it), once — what the step emits as facts, unchanged since 2026-11-30. `told`
+/// (step 1, the node): what its watchers hear — the same, less a subject's restatement that changes
+/// nothing (its status, height, reason and cause those of the latest `<app>/tx/<txid>` fact): an
+/// instance hears only when something it watches changed.
+pub const RecordFacts = struct { raised: []const Value, told: []const Value };
+
+pub fn recordFacts(a: Allocator, st: *State, app: []const u8, subjects: []const [32]u8, latest: Latest) !RecordFacts {
+    var raised: std.ArrayList(Value) = .empty;
+    try raised.appendSlice(a, try statusEvents(a, st, app, null));
+    var told: std.ArrayList(Value) = .empty;
+    try told.appendSlice(a, raised.items);
+    for (subjects) |t| if (try st.holds(t)) {
+        const now = try statusNow(a, st, app, t);
+        var said = false;
+        for (raised.items) |f| {
+            if (eql(u8, f.getText("event").?, now.getText("event").?) and eql(u8, f.getText("status").?, now.getText("status").?)) said = true;
+        }
+        if (said) continue;
+        try raised.append(a, now);
+        // No watcher, nobody to tell: the index is not read (a chain app that never watches reads
+        // exactly what it read before).
+        if ((try st.watchersOf(t)).len == 0) continue;
+        if (!(try sameAsLatest(a, now, latest))) try told.append(a, now);
+    };
+    return .{ .raised = raised.items, .told = told.items };
+}
+
+/// Whether the latest fact under `fact`'s name says what it says (status, height, reason, cause).
+fn sameAsLatest(a: Allocator, fact: Value, latest: Latest) !bool {
+    const last = (try latest.of(a, fact.getText("event").?)) orelse return false;
+    for ([_][]const u8{ "status", "reason", "by" }) |k| {
+        const x = fact.getText(k);
+        const y = last.getText(k);
+        if ((x == null) != (y == null)) return false;
+        if (x != null and !eql(u8, x.?, y.?)) return false;
+    }
+    return fact.getUint("height") == last.getUint("height");
+}
+
+// ------------------------------------------------------------ the node's watchers (step 1)
+
+/// The event a watcher is told by (step 1, the node): `<app>/watch/<handle>/<callback>`, the watcher
+/// id (`<handle>/<callback>`) under the app's name.
+pub fn watchName(a: Allocator, app: []const u8, id: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}/watch/{s}", .{ app, id });
+}
+
+/// The txid a status fact names (`<app>/tx/<txid hex>`), or null for any other fact.
+fn factTxid(app: []const u8, fact: Value) ?[32]u8 {
+    const name = fact.getText("event") orelse return null;
+    if (name.len != app.len + 4 + 64 or !std.mem.startsWith(u8, name, app) or !eql(u8, name[app.len .. app.len + 4], "/tx/")) return null;
+    return c.header.fromHex(name[app.len + 4 ..]) catch null;
+}
+
+/// One entry of a watch event's `changes`, from a status fact: {txid (hex), tx: <its bitcoin-tx CID>,
+/// status, height?, block? (hex), offset?, reason?, by?} — `block` and `offset` (its leaf's) for `mined`.
+pub fn changeOf(a: Allocator, st: *State, txid: [32]u8, fact: Value) !Value {
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    try es.appendSlice(a, &.{
+        .{ .key = "txid", .value = try txidText(a, txid) },
+        .{ .key = "tx", .value = .{ .cid = try a.dupe(u8, &c.store.hashCid(.tx, txid)) } },
+        .{ .key = "status", .value = fact.get("status").? },
+    });
+    if (fact.get("height")) |h| try es.append(a, .{ .key = "height", .value = h });
+    if (eql(u8, fact.getText("status").?, "mined")) if (try st.proofRecord(txid)) |r| {
+        try es.append(a, .{ .key = "block", .value = try txidText(a, c.store.bitcoinHash(r.block) orelse return error.BadIndex) });
+        try es.append(a, .{ .key = "offset", .value = .{ .uint = r.pos.offset } });
+    };
+    if (fact.get("reason")) |r| try es.append(a, .{ .key = "reason", .value = r });
+    if (fact.get("by")) |b| try es.append(a, .{ .key = "by", .value = b });
+    return .{ .map = es.items };
+}
+
+/// A watch event (emitted as a fact: the kernel adds `kind: "event"` and `app`): {event:
+/// "<app>/watch/<handle>/<callback>", watcher: <handle>, callback, node: <the chain state record the step
+/// saved>, headers: <the root of that state's height → header map> | null, changes, blocks: <every
+/// change's tx, once>}.
+fn watchEventOf(a: Allocator, app: []const u8, id: []const u8, node: []const u8, headers: ?[]const u8, changes: []const Value) !Value {
+    const slash = std.mem.indexOfScalar(u8, id, '/') orelse return error.BadWatcher;
+    var blocks: std.ArrayList(Value) = .empty;
+    each: for (changes) |ch| {
+        const t = ch.get("tx").?.cid;
+        for (blocks.items) |b| if (eql(u8, b.cid, t)) continue :each;
+        try blocks.append(a, .{ .cid = t });
+    }
+    return .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "event", .value = .{ .text = try watchName(a, app, id) } },
+        .{ .key = "watcher", .value = .{ .text = id[0..slash] } },
+        .{ .key = "callback", .value = .{ .text = id[slash + 1 ..] } },
+        .{ .key = "node", .value = .{ .cid = node } },
+        .{ .key = "headers", .value = if (headers) |h| .{ .cid = h } else .null },
+        .{ .key = "changes", .value = .{ .array = try a.dupe(Value, changes) } },
+        .{ .key = "blocks", .value = .{ .array = blocks.items } },
+    }) };
+}
+
+/// A step's fan-out (step 1, the node; after its state is saved as `node`): its status facts, in the
+/// order raised, grouped by the watchers of each fact's transaction (`watchTx`) — ONE event per
+/// watcher, its changes in raise order; watchers in the order they first appear (ties: key order).
+pub fn watchEvents(a: Allocator, st: *State, app: []const u8, node: []const u8, headers: ?[]const u8, facts: []const Value) ![]Value {
+    const Group = struct { id: []const u8, changes: std.ArrayList(Value) = .empty };
+    var groups: std.ArrayList(Group) = .empty;
+    for (facts) |f| {
+        const t = factTxid(app, f) orelse continue;
+        const ws = try st.watchersOf(t);
+        if (ws.len == 0) continue;
+        const ch = try changeOf(a, st, t, f);
+        for (ws) |w| {
+            const g = for (groups.items) |*g| {
+                if (eql(u8, g.id, w)) break g;
+            } else blk: {
+                try groups.append(a, .{ .id = w });
+                break :blk &groups.items[groups.items.len - 1];
+            };
+            try g.changes.append(a, ch);
+        }
+    }
+    const out = try a.alloc(Value, groups.items.len);
+    for (groups.items, out) |g, *o| o.* = try watchEventOf(a, app, g.id, node, headers, g.changes.items);
+    return out;
+}
+
+/// The register handler's one event (step 1, the node): each transaction `id` newly watches, in the
+/// order given (parents first), with its status as it stands; null when there is none.
+pub fn watchEvent(a: Allocator, st: *State, app: []const u8, id: []const u8, node: []const u8, headers: ?[]const u8, txids: []const [32]u8) !?Value {
+    if (txids.len == 0) return null;
+    const changes = try a.alloc(Value, txids.len);
+    for (txids, changes) |t, *ch| ch.* = try changeOf(a, st, t, try statusNow(a, st, app, t));
+    return try watchEventOf(a, app, id, node, headers, changes);
+}
+
 /// The latest record under a fact's name (the event index's `latest`), or null: in the VM the
 /// `events` import; in tests a stand-in.
 pub const Latest = struct {

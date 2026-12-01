@@ -11,8 +11,12 @@
 //!   recheck        the chain stage at COMMIT, at the tip, over the arrival's envelopes: no
 //!                  transaction they bring in spends an output a held, non-rejected other one
 //!                  already spends (a BEEF-proven one never refused); every header a BUMP was checked
-//!                  against still ours; every txid-only entry still held and not rejected; no two
-//!                  envelopes spending one output
+//!                  against still ours; every txid-only entry still held and not rejected; every
+//!                  source of a transaction brought in proven by the BEEF, brought in by it, or held
+//!                  and not rejected; no two envelopes spending one output
+//!   registered     the node's register row's recheck (step 1): the watcher well formed (400
+//!                  ERR_WATCHER); a registration that changes nothing refused (409 ERR_KNOWN)
+//!   register       the node's register handler's state part (step 1): a watch row per transaction
 //!   record         the chain stage's step when the entry is processed (main.zig `onRecord`): each
 //!                  envelope the entry carries in `door.chain` recorded without proving again
 //!                  (`State.ingestChecked`, `recordStage` here)
@@ -135,7 +139,10 @@ pub fn proof(a: Allocator, st: *State, ev: Value) !?Refusal {
 /// envelope's pointer record: each BUMP's header (the one the check found, `block`) must still be
 /// ours at its height (409 ERR_REORGED); each transaction named by txid alone must still be held and
 /// not rejected (409 ERR_HELD); each transaction it brings in — not named by txid alone, not proven
-/// by its BEEF, not held already — must spend no output a held, non-rejected other one spends
+/// by its BEEF, not held already — must take every input from a transaction its BEEF proves, or one
+/// held here and still not rejected (whether the BEEF carries a copy of it or not), or one its BEEF
+/// brings in (rechecked as itself) — else 409 ERR_HELD (step 1, the node's claim, ruled 2026-12-01);
+/// and it must spend no output a held, non-rejected other one spends
 /// (`State.spentInput`, 409 ERR_SPENT), nor one a different transaction of another envelope of this
 /// arrival spends (409 ERR_CONFLICT). A transaction its BEEF proves (mined) is never refused: the
 /// chain state rejects what it double-spends. A record or transaction not readable: 500 ERR_UNSPENT.
@@ -148,6 +155,13 @@ pub fn recheck(a: Allocator, st: *State, s: Store, envs: []const Value) !?Refusa
         const txs = rec.getArray("txs") orelse return .{ .status = 500, .code = "ERR_UNSPENT", .reason = "not a pointer record" };
         const marks = rec.getArray("marks") orelse return .{ .status = 500, .code = "ERR_UNSPENT", .reason = "not a pointer record" };
         const by = c.record.provenBy(a, rec) catch return .{ .status = 500, .code = "ERR_UNSPENT", .reason = "not a pointer record" };
+        // Step 1 (the node's claim, ruled 2026-12-01): which transactions this BEEF carries, and which
+        // of them its BUMPs prove — an input's source is judged against them below.
+        var in_beef: std.AutoHashMapUnmanaged([32]u8, bool) = .empty;
+        for (txs, by) |t, proven| if (t == .cid) if (c.store.bitcoinHash(t.cid)) |h| {
+            const g = try in_beef.getOrPut(a, h);
+            if (!g.found_existing or proven != null) g.value_ptr.* = proven != null;
+        };
         for (rec.getArray("bumps") orelse &.{}) |b| {
             const block = b.getCid("block") orelse continue;
             const height: u32 = std.math.cast(u32, b.getUint("height") orelse continue) orelse continue;
@@ -169,6 +183,18 @@ pub fn recheck(a: Allocator, st: *State, s: Store, envs: []const Value) !?Refusa
             if (try st.holds(txid)) continue;
             const raw = s.get(a, t.cid) catch return .{ .status = 500, .code = "ERR_UNSPENT", .reason = "a transaction the check named is not readable" };
             const tx = c.bsvz.transaction.Transaction.parse(a, raw) catch continue;
+            // Every input's source: a transaction this BEEF proves (a proof stands on its own), or one
+            // held here — then still held and not rejected, whether the BEEF carries a copy of it or the
+            // check read it from held state —, or one this BEEF brings in, rechecked as itself.
+            for (tx.inputs) |in| {
+                const src = in.previous_outpoint.txid.bytes;
+                const carried = in_beef.get(src);
+                if (carried != null and carried.?) continue;
+                if (try st.holds(src)) {
+                    if (try st.heldLive(src)) continue;
+                } else if (carried != null) continue;
+                return .{ .status = 409, .code = "ERR_HELD", .reason = try std.fmt.allocPrint(a, "NotHeld: {s}, the source of an input of {s}, is not held here or is now rejected", .{ &c.header.toHex(src), &c.header.toHex(txid) }) };
+            }
             if (try st.spentInput(txid, tx)) |sp| {
                 const o = try c.store.outpointOf(&sp.op);
                 return .{ .status = 409, .code = "ERR_SPENT", .reason = try std.fmt.allocPrint(a, "InputSpent: input {s}.{d} is already spent by {s}", .{ &c.header.toHex(o.txid), o.vout, &c.header.toHex(sp.by) }) };
@@ -198,6 +224,100 @@ pub fn recordStage(a: Allocator, st: *State, envs: []const Value) ![]const c.sta
     const out = try a.alloc(c.state.Ingested, envs.len);
     for (envs, out) |env, *o| o.* = try st.ingestChecked(env);
     return out;
+}
+
+// ------------------------------------------------------------ the node: register (step 1)
+
+/// A watcher as the node's register row names it: `?watcher=<handle>&callback=<event name>`. Its id
+/// (the `watchTx` key's tail, skein-sdk `State.addWatchTx`) is `<handle>/<callback>`: a handle has no
+/// `/`, so the id splits at its first one.
+pub const Watcher = struct { handle: []const u8, callback: []const u8, id: []const u8 };
+
+pub const WatcherOf = union(enum) { ok: Watcher, bad: []const u8 };
+
+/// One query parameter, percent-decoded (`+` a space), its first occurrence; null when absent.
+fn queryParam(a: Allocator, query: []const u8, name: []const u8) !?[]const u8 {
+    var it = std.mem.splitScalar(u8, if (std.mem.startsWith(u8, query, "?")) query[1..] else query, '&');
+    while (it.next()) |kv| {
+        const i = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        if (!eql(u8, kv[0..i], name)) continue;
+        const v = try a.dupe(u8, kv[i + 1 ..]);
+        for (v) |*ch| if (ch.* == '+') {
+            ch.* = ' ';
+        };
+        return std.Uri.percentDecodeInPlace(v);
+    }
+    return null;
+}
+
+fn hasSpaceOrNul(s: []const u8) bool {
+    for (s) |ch| if (ch == ' ' or ch == 0) return true;
+    return false;
+}
+
+/// An event name as the kernel takes one: `/`-separated segments, none empty, no space or NUL.
+fn isEventName(s: []const u8) bool {
+    if (s.len == 0 or hasSpaceOrNul(s)) return false;
+    var it = std.mem.splitScalar(u8, s, '/');
+    while (it.next()) |seg| if (seg.len == 0) return false;
+    return true;
+}
+
+/// The watcher a register request's query names, or why it names none.
+pub fn watcherOf(a: Allocator, query: []const u8) !WatcherOf {
+    const handle = (try queryParam(a, query, "watcher")) orelse return .{ .bad = "the query names no watcher (?watcher=<handle>&callback=<event name>)" };
+    const callback = (try queryParam(a, query, "callback")) orelse return .{ .bad = "the query names no callback (?watcher=<handle>&callback=<event name>)" };
+    if (handle.len == 0 or hasSpaceOrNul(handle) or std.mem.indexOfScalar(u8, handle, '/') != null)
+        return .{ .bad = "watcher: a handle is not empty and has no '/', space or NUL" };
+    if (!isEventName(callback)) return .{ .bad = "callback: an event name ('/'-separated segments, none empty, no space or NUL)" };
+    return .{ .ok = .{ .handle = handle, .callback = callback, .id = try std.mem.concat(a, u8, &.{ handle, "/", callback }) } };
+}
+
+/// `registered`, the register row's recheck (at COMMIT, at the tip, after `recheck`), over the arg a
+/// row's recheck gets ({request, row, method, path, query, headers, body: <the envelope chain.beef put
+/// there>}): null (passes), or the refusal. 400 ERR_WATCHER: the query names no well-formed watcher.
+/// 409 ERR_KNOWN: every transaction of the BEEF is held, the watcher watches every one, and the BEEF
+/// proves none the node holds unproven or rejected — the registration would change nothing. 500
+/// ERR_UNSPENT: the envelope or its pointer record unreadable.
+pub fn registered(a: Allocator, st: *State, s: Store, arg: Value) !?Refusal {
+    const w = switch (try watcherOf(a, arg.getText("query") orelse "")) {
+        .bad => |why| return .{ .status = 400, .code = "ERR_WATCHER", .reason = why },
+        .ok => |x| x,
+    };
+    const e = c.record.envelopeOf(arg.get("body") orelse .null) orelse return .{ .status = 500, .code = "ERR_UNSPENT", .reason = "the register request's body is not the envelope chain.beef put there" };
+    const rec = s.getValue(a, e.beef) catch return .{ .status = 500, .code = "ERR_UNSPENT", .reason = "the pointer record the check named is not readable" };
+    const txs = rec.getArray("txs") orelse return .{ .status = 500, .code = "ERR_UNSPENT", .reason = "not a pointer record" };
+    const by = c.record.provenBy(a, rec) catch return .{ .status = 500, .code = "ERR_UNSPENT", .reason = "not a pointer record" };
+    for (txs, by) |t, proven| {
+        if (t != .cid) continue;
+        const txid = c.store.bitcoinHash(t.cid) orelse continue;
+        if (!(try st.holds(txid))) return null;
+        if (!(try st.watches(txid, w.id))) return null;
+        if (proven != null and (try st.status(txid)) != .proven) return null;
+    }
+    return .{ .status = 409, .code = "ERR_KNOWN", .reason = try std.fmt.allocPrint(a, "Known: every transaction of this BEEF is held and watched by {s}, and it proves nothing new", .{w.id}) };
+}
+
+/// What `register` came to: every transaction of the BEEF, parents first, and those whose watch row
+/// it added (the same order).
+pub const Registered = struct { txids: []const [32]u8, new: []const [32]u8 };
+
+/// The register handler's state part, after the record step: `id` watches every transaction of the
+/// BEEF `envelope` stands for (txid-only ones too), parents first — the order the record step recorded
+/// them (`beef.sorted`). error.NotHeld: one is not held (the rechecks and the record step make that
+/// impossible).
+pub fn register(a: Allocator, st: *State, s: Store, envelope: Value, id: []const u8) !Registered {
+    const bytes = c.record.wireOf(a, s, envelope) catch return error.BadEnvelope;
+    const parsed = c.beef.parse(a, bytes) catch return error.BadEnvelope;
+    const b = c.beef.sorted(a, parsed) catch return error.BadEnvelope;
+    const txids = try a.alloc([32]u8, b.entries.len);
+    var new: std.ArrayList([32]u8) = .empty;
+    for (b.entries, txids) |e, *t| {
+        t.* = e.txid;
+        if (!(try st.holds(e.txid))) return error.NotHeld;
+        if (try st.addWatchTx(e.txid, id)) try new.append(a, e.txid);
+    }
+    return .{ .txids = txids, .new = new.items };
 }
 
 // ------------------------------------------------------------ ingest

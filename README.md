@@ -92,6 +92,14 @@ of its own: one it cannot prove stays unproven for as long as it is held.
 The image grants `chain.status` to the host's status service key (its rejections arrive at
 `/chain/rejected`).
 
+Installed as the install's one node (skein next, step 1), the host's chain service registers a BEEF at
+`/chain/register` (`?watcher=<handle>&callback=<event name>`; reached only through that service):
+the claim (`recheck`, which also refuses a transaction whose input's source is neither proven by nor
+brought in by the BEEF and is not held live here), then `registered` (400 ERR_WATCHER, 409
+ERR_KNOWN), the record step, then a watch row per transaction and one event to the new watcher. Every
+step that raises status facts then tells each watcher of those transactions in one event
+`chain/watch/<handle>/<callback>` (docs/CHAIN.md, "The watch event").
+
 ## Build and test
 
 Zig 0.16.0 (`mise.toml`).

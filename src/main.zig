@@ -17,6 +17,21 @@
 //!                                                  rejection word (REJECTED, INVALID, MALFORMED)
 //!                                                  changes anything; not held → outcome `unknown`.
 //!                                                  Answered {status: 200, body: {txid, outcome}}
+//!   request /chain/register  role anyone,          step 1 (2026-12-01), the chain app as the install's
+//!                          service chain           one node: only the host's chain service reaches it.
+//!                          checks [chain.beef]     Body the BEEF; query ?watcher=<handle>&callback=<event
+//!                          recheck chain.registered  name>. The claim is the chain stage's (recheck); the
+//!                          handler chain.register  row's recheck refuses a malformed watcher (400
+//!                                                  ERR_WATCHER) and a registration that changes nothing
+//!                                                  (409 ERR_KNOWN); after the record step the handler
+//!                                                  adds a watch row per transaction and tells the new
+//!                                                  watcher (`onRegister`). Answered {status: 200, body:
+//!                                                  {txids}}
+//!
+//! Step 1, the node's watchers: every step that raises status facts, after its state is saved, tells
+//! each watcher of those transactions in ONE event `<app>/watch/<handle>/<callback>` {watcher, callback,
+//! node, headers, changes, blocks} (`fanOut`; shape.watchEvents). The record step's restatement of a
+//! subject's status that changes nothing is raised as before but told to no one (shape.recordFacts).
 //!
 //! The chain stage (skein next, 2026-11-30; plan-chain-stage.md section I): every BEEF enters
 //! through this app, installed as `chain`, before any handler knows of it. Its functions as checks
@@ -28,7 +43,8 @@
 //! a held other, headers still ours, txid-only entries still held, no two envelopes spending one
 //! output); when the entry is processed, before the handler, it runs the step `record` (args {fn:
 //! "record", envelopes}: each recorded without proving again, then subscriptions, facts, the state
-//! saved, broadcasts). Its in-VM call: `ingest {beef}` from another app's step, for a transaction
+//! saved, broadcasts). Step 1: `registered`, the register row's recheck. Its in-VM call:
+//! `ingest {beef}` from another app's step, for a transaction
 //! made inside a handler — always verified in full, recorded in that step, each transaction left
 //! unproven broadcast (an emit), answered {txid, status, height?, reason?, by?}. src/checks.zig
 //! holds them, pure.
@@ -62,6 +78,7 @@
 //! Every step keeps a result record:
 //!   {kind: "chain-result", op: "pointer" | "merkle" | "rejected", chain?: {root, height, fork}, txid?, txStatus?, outcome?, facts?: [{event, status}], state}
 //!   {kind: "chain-result", op: "outputs", txid, posted}   (a status fact's subscription step; the output facts not listed)
+//!   {kind: "chain-result", op: "register", watcher, txids, watched, state}   (kept; the handler answers)
 //! and prints its CID; the request handler (`rejected`) prints its answer instead.
 const std = @import("std");
 const c = @import("chain");
@@ -113,6 +130,9 @@ const Step = struct {
 const POINTER_FN = "pointer";
 const MERKLE_FN = "merkle";
 const REJECTED_FN = "rejected";
+/// Step 1, the node: the register row's handler (request /chain/register) and its recheck (a call).
+const REGISTER_FN = "register";
+const REGISTERED_FN = "registered";
 
 /// The chain stage's step (plan-chain-stage.md I.6): the kernel runs it when an entry carrying
 /// `door.chain` is processed, before the handler, with args {fn: "record", envelopes}.
@@ -140,6 +160,9 @@ fn run(a: Allocator) anyerror!void {
     if (eql(u8, func, PARENTS_FN) and args.getCid("event") != null) return onParents(a, &p, args, state, head_name);
     if (eql(u8, func, CHILDREN_FN) and args.getCid("event") != null) return onChildren(a, &p, args, state, head_name);
     if (eql(u8, func, BLOCK_FN) and args.getCid("event") != null) return onBlock(a, &p, args, state, head_name);
+
+    // Step 1, the node: the register row's handler.
+    if (eql(u8, func, REGISTER_FN)) return onRegister(a, &p, args, state, head_name);
 
     var answer: ?Value = null;
     if (eql(u8, func, POINTER_FN) or eql(u8, func, MERKLE_FN)) {
@@ -174,6 +197,7 @@ fn run(a: Allocator) anyerror!void {
 
     const new_state = try p.st.save();
     if (state == null or !eql(u8, state.?, new_state)) try vm.advance(head_name, new_state);
+    try fanOut(a, &p.st, conf.app, new_state, facts);
     var out: std.ArrayList(cbor.Entry) = .empty;
     try out.appendSlice(a, &.{
         .{ .key = "kind", .value = .{ .text = "chain-result" } },
@@ -247,6 +271,19 @@ fn raise(a: Allocator, st: *State, app: []const u8, facts: []const Value) !void 
     }
 }
 
+/// Step 1, the node: after a step saved its state (`node`), each watcher of a transaction among the
+/// status facts `facts` hears ONE event `<app>/watch/<handle>/<callback>` listing them (shape.watchEvents).
+/// Emitted after the save, so every status fact keeps its place; nothing when no one watches.
+fn fanOut(a: Allocator, st: *State, app: []const u8, node: []const u8, facts: []const Value) !void {
+    for (try shape.watchEvents(a, st, app, node, headersOf(st), facts)) |e| _ = try vm.emitEvent(a, e);
+}
+
+/// The root of the saved state's height → header map (what `Chain.at` reads; after a `chain` event,
+/// the host chain record's), or null: a watch event's `headers`.
+fn headersOf(st: *State) ?[]const u8 {
+    return st.map("headers").root;
+}
+
 /// A transaction proven on our best chain is tied to the block its linkage names (`block` on
 /// `<app>/block/<hash>`; the kernel keeps one subscription per name).
 fn wireBlock(a: Allocator, st: *State, app: []const u8, t: [32]u8) !void {
@@ -271,14 +308,15 @@ fn tailHash(name: []const u8) ![32]u8 {
 }
 
 /// Save the state when it changed; keep the step's result record.
-fn finishStep(a: Allocator, p: *Step, state: ?[]const u8, head_name: []const u8, op: []const u8, subject: [32]u8, n: usize) !void {
+fn finishStep(a: Allocator, p: *Step, state: ?[]const u8, head_name: []const u8, op: []const u8, subject: [32]u8, facts: []const Value) !void {
     const new_state = try p.st.save();
     if (state == null or !eql(u8, state.?, new_state)) try vm.advance(head_name, new_state);
+    try fanOut(a, &p.st, p.conf.app, new_state, facts);
     _ = try vm.finish(a, .{ .map = try a.dupe(cbor.Entry, &.{
         .{ .key = "kind", .value = .{ .text = "chain-result" } },
         .{ .key = "op", .value = .{ .text = op } },
         .{ .key = "txid", .value = try p.hex(subject) },
-        .{ .key = "facts", .value = .{ .uint = n } },
+        .{ .key = "facts", .value = .{ .uint = facts.len } },
         .{ .key = "state", .value = .{ .cid = new_state } },
     }) });
 }
@@ -291,7 +329,7 @@ fn onParents(a: Allocator, p: *Step, args: Value, state: ?[]const u8, head_name:
     const facts = try shape.parentFacts(a, &p.st, p.conf.app, parent);
     try raise(a, &p.st, p.conf.app, facts);
     for (p.st.revived.items) |t| try vm.broadcast(a, t, (try p.st.beefOf(t)).?);
-    try finishStep(a, p, state, head_name, PARENTS_FN, parent, facts.len);
+    try finishStep(a, p, state, head_name, PARENTS_FN, parent, facts);
 }
 
 /// 0.11.0: a transaction's status fact, on behalf of its parents — its `children` subscription's step.
@@ -302,7 +340,7 @@ fn onChildren(a: Allocator, p: *Step, args: Value, state: ?[]const u8, head_name
     const facts = try shape.childFacts(a, &p.st, p.conf.app, child);
     try raise(a, &p.st, p.conf.app, facts);
     for (p.st.revived.items) |t| try vm.broadcast(a, t, (try p.st.beefOf(t)).?);
-    try finishStep(a, p, state, head_name, CHILDREN_FN, child, facts.len);
+    try finishStep(a, p, state, head_name, CHILDREN_FN, child, facts);
 }
 
 /// 0.11.0: a block's place changed — its subscription's step. What was mined in it is re-read from
@@ -313,7 +351,7 @@ fn onBlock(a: Allocator, p: *Step, args: Value, state: ?[]const u8, head_name: [
     const height: u32 = @intCast(rec.getUint("height") orelse return error.BadEvent);
     const facts = try shape.blockFacts(a, &p.st, p.conf.app, hash, height, latestReader());
     try raise(a, &p.st, p.conf.app, facts);
-    try finishStep(a, p, state, head_name, BLOCK_FN, hash, facts.len);
+    try finishStep(a, p, state, head_name, BLOCK_FN, hash, facts);
 }
 
 /// 0.11.0 (David 2026-11-10): a linkage fact of a transaction `t` we hold — its subscription's step.
@@ -326,7 +364,7 @@ fn onProven(a: Allocator, p: *Step, args: Value, state: ?[]const u8, head_name: 
     // The block subscription follows the linkage, not the fact: re-linked at the same height (no new
     // `mined` fact), it is still tied to its new block.
     try wireBlock(a, &p.st, p.conf.app, t);
-    try finishStep(a, p, state, head_name, PROOF_FN, t, facts.len);
+    try finishStep(a, p, state, head_name, PROOF_FN, t, facts);
 }
 
 /// 0.10.0 (David 2026-11-09): a status fact of a transaction `t` — its subscription's step. Each output
@@ -406,6 +444,35 @@ fn onRejected(p: *Step, args: Value) !Value {
     }) });
 }
 
+/// Step 1, the node: the register row's handler (request /chain/register, reached only through the
+/// host's chain service; its checks and both rechecks passed and the record step recorded the BEEF).
+/// The watcher the query names watches every transaction of the BEEF (args.body, the envelope), parents
+/// first; the state saved; when any row is new, ONE event to that watcher listing those transactions
+/// with their status as it stands. Answered {status: 200, body: dag-cbor {txids: [<hex>, …]}} (every
+/// transaction of the BEEF, parents first); the result record {kind: "chain-result", op: "register",
+/// watcher, txids, watched, state} kept.
+fn onRegister(a: Allocator, p: *Step, args: Value, state: ?[]const u8, head_name: []const u8) !void {
+    const w = switch (try checks.watcherOf(a, args.getText("query") orelse "")) {
+        .bad => |why| return vm.refuse(why),
+        .ok => |x| x,
+    };
+    const got = try checks.register(a, &p.st, vm.store(), args.get("body") orelse return error.BadInput, w.id);
+    const new_state = try p.st.save();
+    if (state == null or !eql(u8, state.?, new_state)) try vm.advance(head_name, new_state);
+    if (try shape.watchEvent(a, &p.st, p.conf.app, w.id, new_state, headersOf(&p.st), got.new)) |e| _ = try vm.emitEvent(a, e);
+    const txids = try a.alloc(Value, got.txids.len);
+    for (got.txids, txids) |t, *x| x.* = try p.hex(t);
+    try vm.keep(try vm.store().putValue(a, .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "kind", .value = .{ .text = "chain-result" } },
+        .{ .key = "op", .value = .{ .text = REGISTER_FN } },
+        .{ .key = "watcher", .value = .{ .text = w.id } },
+        .{ .key = "txids", .value = .{ .array = txids } },
+        .{ .key = "watched", .value = .{ .uint = got.new.len } },
+        .{ .key = "state", .value = .{ .cid = new_state } },
+    }) }));
+    return vm.answer(a, try httpAnswer(a, 200, .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "txids", .value = .{ .array = txids } }}) }));
+}
+
 fn httpAnswer(a: Allocator, status: u64, body: Value) !Value {
     return .{ .map = try a.dupe(cbor.Entry, &.{
         .{ .key = "status", .value = .{ .uint = status } },
@@ -427,20 +494,15 @@ fn onRecord(a: Allocator, p: *Step, args: Value, state: ?[]const u8, head_name: 
     const got = try checks.recordStage(a, &p.st, envs);
     try subscribeAdded(a, &p.st, app);
     for (try shape.proofEvents(a, &p.st, app)) |e| _ = try vm.emitEvent(a, e);
-    var facts: std.ArrayList(Value) = .empty;
-    try facts.appendSlice(a, try shape.statusEvents(a, &p.st, app, null));
-    // Each subject's status as it stands, also when it was held before (as `ingest` answers it).
-    for (got) |g| if (try p.st.holds(g.txid)) {
-        const now = try shape.statusNow(a, &p.st, app, g.txid);
-        var said = false;
-        for (facts.items) |f| {
-            if (eql(u8, f.getText("event").?, now.getText("event").?) and eql(u8, f.getText("status").?, now.getText("status").?)) said = true;
-        }
-        if (!said) try facts.append(a, now);
-    };
-    try raise(a, &p.st, app, facts.items);
+    // Each subject's status as it stands is raised too, also when it was held before (as `ingest`
+    // answers it); step 1: its watchers hear it only when it changed (shape.recordFacts).
+    const subjects = try a.alloc([32]u8, got.len);
+    for (got, subjects) |g, *t| t.* = g.txid;
+    const facts = try shape.recordFacts(a, &p.st, app, subjects, latestReader());
+    try raise(a, &p.st, app, facts.raised);
     const new_state = try p.st.save();
     if (state == null or !eql(u8, state.?, new_state)) try vm.advance(head_name, new_state);
+    try fanOut(a, &p.st, app, new_state, facts.told);
     const txids = try a.alloc(Value, got.len);
     for (got, txids) |g, *t| {
         for (g.registered) |r| try vm.broadcast(a, r, (try p.st.beefOf(r)).?);
@@ -450,7 +512,7 @@ fn onRecord(a: Allocator, p: *Step, args: Value, state: ?[]const u8, head_name: 
         .{ .key = "kind", .value = .{ .text = "chain-result" } },
         .{ .key = "op", .value = .{ .text = RECORD_FN } },
         .{ .key = "txids", .value = .{ .array = txids } },
-        .{ .key = "facts", .value = .{ .uint = facts.items.len } },
+        .{ .key = "facts", .value = .{ .uint = facts.raised.len } },
         .{ .key = "state", .value = .{ .cid = new_state } },
     }) });
 }
@@ -480,6 +542,7 @@ fn onCall(a: Allocator, in: Value) !void {
         const envs = v.getArray("envelopes") orelse return error.BadInput;
         return vm.write(if (try checks.recheck(a, &st, s, envs)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
     }
+    if (eql(u8, name, REGISTERED_FN)) return vm.write(if (try checks.registered(a, &st, s, v)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
     return error.UnknownFn;
 }
 
@@ -528,9 +591,11 @@ fn ingestCall(a: Allocator, in: Value) !void {
     };
     try subscribeAdded(a, &st, conf.app);
     for (try shape.proofEvents(a, &st, conf.app)) |e| _ = try vm.emitEvent(a, e);
-    try raise(a, &st, conf.app, try shape.statusEvents(a, &st, conf.app, got.txid));
+    const facts = try shape.statusEvents(a, &st, conf.app, got.txid);
+    try raise(a, &st, conf.app, facts);
     const new_state = try st.save();
     if (state == null or !eql(u8, state.?, new_state)) try vm.advance(head_name, new_state);
+    try fanOut(a, &st, conf.app, new_state, facts);
     for (got.registered) |t| try vm.broadcast(a, t, (try st.beefOf(t)).?);
     return vm.answer(a, try shape.ingestAnswer(a, &st, conf.app, got.txid));
 }
