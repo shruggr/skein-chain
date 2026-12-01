@@ -118,24 +118,33 @@ the host chain's blocks are never deleted.
 
 ## Its interface (skein next, SPEC.md section 6)
 
-Every BEEF enters through the chain app. The app's rows and functions:
+Every BEEF enters through the chain app, installed as `chain`: the chain stage (2026-11-30), ahead of
+every handler. There is no BEEF trust anywhere else. Two doors lead into it: a row whose body is the
+BEEF names `chain.beef` in its `checks` (door 1); a message only its app understands has that app's
+own check take the BEEF from the field it knows and call `validate` (door 2). The kernel keeps every
+envelope this app answered for the arrival — from its own answers, whichever check asked — and,
+dropped on any refusal, writes them into the entry (`door.chain`). At COMMIT it calls `confirm`;
+when the entry is processed, before the handler, it runs the step `record`. The handler only reads
+the chain state. The app's rows and functions:
 
 | what | where | does |
 |---|---|---|
-| check `chain.beef` | named in another app's row `checks` (the overlay's `/overlay/submit`, `/overlay/sync`, `/overlay/register`) | before the entry, read only: every BEEF the package carries — the request body, a top-level field of a dag-cbor body, an event record's top-level field — proven against `chain/state` (skein-sdk `chaindoor`: SPV, every BUMP's root the header's at its height, every unproven transaction's inputs earlier in the BEEF or held, its scripts run; a txid-only entry only for a transaction held and not rejected). Passed: the transactions, BUMPs, merkle nodes and the pointer record named as the blocks to store (the kernel writes them at COMMIT), the package handed back with each BEEF's bytes replaced by its envelope `{form, beef: <pointer record>, subject?, vout?}`. Refused (400 ERR_BEEF, the verifier's error first: MissingInput, ScriptFailed, UnknownHeader, UnknownTxidOnly, …): nothing stored, nothing logged |
-| recheck `chain.unspent` | named in another app's row `recheck` | at COMMIT, at the tip: no transaction the package's BEEFs bring in (not held, not proven by its BEEF) spends an output a held, non-rejected other one already spends (409 ERR_SPENT `InputSpent: input <txid>.<vout> is already spent by <txid>`); every header a BUMP was checked against still ours at its height (409 ERR_REORGED). A transaction its BEEF proves is never refused: the chain state rejects what it double-spends |
+| check `chain.beef` (door 1) | named in another app's row `checks` (the overlay's `/overlay/submit`, `/overlay/sync`) | before the entry, read only: a request whose WHOLE body is a BEEF, proven against `chain/state` (skein-sdk `chaindoor`: SPV, every BUMP's root the header's at its height, every unproven transaction's inputs earlier in the BEEF or held, its scripts run; a txid-only entry only for a transaction held and not rejected). Passed `{pass: {request, blocks, envelope}}`: the transactions, BUMPs, merkle nodes and the pointer record named as the blocks to store (the kernel writes them at COMMIT), the package handed back with the body replaced by its envelope `{form, beef: <pointer record>, subject?, vout?}`, and that envelope (the kernel keeps it for the chain stage). Refused (400 ERR_BEEF, the verifier's error first: MissingInput, ScriptFailed, UnknownHeader, UnknownTxidOnly, …): nothing stored, nothing logged. A body that is not a BEEF (no field of it is looked into) and an event record are refused |
+| `validate {beef: bytes}` (door 2) | called by another app's check: `call(<the program at chain/app programs.chain>, "validate", <dag-cbor {beef}>)` | the same proof over a BEEF that check took from a field only its app knows (skein-sdk `chaindoor.check.pointerOf`); the blocks put. Answer `{pass: {envelope, blocks}}` or `{reject: {status: 400, code: "ERR_BEEF", reason}}`. The calling check may put the envelope where the BEEF was in its own package; it need not name the blocks (the kernel takes them from this app's answer). An app adds conditions on top; it never substitutes for this |
+| `confirm {envelopes}` | the kernel, at COMMIT, when the arrival carries envelopes (the chain stage; no row names it) | at the tip, read only, before the row's own recheck: refused 409 ERR_SPENT (a transaction an envelope brings in — not held, not proven by its BEEF — spends an output a held, non-rejected other one already spends: `InputSpent: input <txid>.<vout> is already spent by <txid>`), 409 ERR_REORGED (a header a BUMP was checked against no longer ours at its height), 409 ERR_HELD (a transaction named by txid alone no longer held, or now rejected), 409 ERR_CONFLICT (two envelopes of the arrival bring in different transactions spending one output), 500 ERR_UNSPENT (a pointer record or transaction unreadable). A transaction its BEEF proves is never refused: the chain state rejects what it double-spends. `{pass: {}}` otherwise |
+| step `record` | the kernel, processing an entry that carries `door.chain`, before the handler (args `{fn: "record", envelopes}`) | each envelope in order recorded WITHOUT proving again (skein-sdk `State.ingestChecked`: which transactions a BUMP proves is the record's `proves`); then as `ingest` below: subscriptions, the proof and status facts (each envelope's subject's too), `chain/state` saved and advanced, a broadcast per transaction left unproven. Its result record `{kind: "chain-result", op: "record", txids, facts, state}`; the kernel reads no answer. It reads nothing of the entry but its args. A failure stops the instance at that entry |
 | check `chain.proof` | the event row `chain/proof` | before the entry: a proof `{kind: "proof", subject \| txid, path}` for a held transaction whose root is our header's at its height. Refused: an early proof (no header there yet: 425 ERR_EARLY_PROOF — the host offers it again after the header), a wrong root or a malformed path (422), a transaction not held (404) |
 | event `chain` | handler `chain.pointer` | the host chain's pointer `{kind: "chain", root, height}`: unsigned and unchecked; this state's headers point at the host chain record (below) |
 | event `chain/proof` | handler `chain.merkle` | the checked proof saved (a header that moved between the check and the step is recorded as the outcome) |
 | request `/chain/rejected` | role `chain.status`, handler `chain.rejected` | the one status resting on someone's word: body dag-cbor `{txid, txStatus}` from the host's status service (its own key holds `chain.status`). Only a rejection word (REJECTED, INVALID, MALFORMED) changes anything; a transaction not held: outcome `unknown`. Answer `{status: 200, body: {txid, outcome}}` |
-| in-VM call `ingest {beef}` | from another app's step | recorded in that step (below) |
+| in-VM call `ingest {beef}` | from another app's step, for a transaction made inside a handler | recorded in that step (below) |
 
-**`ingest {beef}`** — the envelope `chain.beef` wrote, or bytes / hex. An envelope over a pointer
-record the driving entry's kernel-written `door.blocks` lists (the chain app's own check wrote it,
-before the entry) is recorded WITHOUT proving again (skein-sdk `State.ingestChecked`: which
-transactions a BUMP proves is the record's `proves`); any other BEEF — the swap a validator signed in
-its step, an envelope over a record the entry does not list — is verified in full (`State.ingest`).
-Then every transaction it carries is recorded, every proof it carries put; a transaction spending an
+**`ingest {beef}`** — bytes, hex, or an envelope (its bytes read back). For a transaction made inside a
+handler (the swap a validator signed in its step); an arrival's BEEF is not handed here — the chain
+stage recorded it before the handler. Always verified in full (`State.ingest`): the new transaction's
+own scripts; its parents are not proven again — one the instance already holds is skipped, and an
+input's parent is looked up in the BEEF, then in the instance's held transactions (held and not
+rejected). Then every transaction it carries is recorded, every proof it carries put; a transaction spending an
 output a proven held one spends is rejected at once (`double-spent`); each one left unproven
 registers its broadcast and is **broadcast** — the event `{event: "broadcast", tx: <its CID>, beef:
 <its Atomic BEEF>}`, which the host carries to its network. Nothing is awaited and nobody is answered

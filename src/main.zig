@@ -18,14 +18,20 @@
 //!                                                  changes anything; not held → outcome `unknown`.
 //!                                                  Answered {status: 200, body: {txid, outcome}}
 //!
-//! Its functions as checks (calls, `check: true`; named in other apps' rows): `beef` (chain.beef:
-//! every BEEF the package carries proven, the blocks named, the package handed back with envelopes),
-//! `validate` (another app's check hands it {beef: bytes} from a field only it knows: the envelope
-//! and the blocks), `proof` (chain.proof), `unspent` (chain.unspent, a recheck at COMMIT). Its in-VM call: `ingest
-//! {beef}` from another app's step — recorded in that step (an envelope over a pointer record the
-//! driving entry's door.blocks lists: without proving again; anything else verified in full), each
-//! transaction left unproven broadcast (an emit), answered {txid, status, height?, reason?, by?}.
-//! src/checks.zig holds the four, pure.
+//! The chain stage (skein next, 2026-11-30; plan-chain-stage.md section I): every BEEF enters
+//! through this app, installed as `chain`, before any handler knows of it. Its functions as checks
+//! (calls, `check: true`): `beef` (chain.beef, door 1: a request whose whole body is a BEEF, proven;
+//! the blocks named; the package handed back with the body replaced by the envelope; the envelope),
+//! `validate` (door 2: another app's check hands it {beef: bytes} from a field only it knows; the
+//! envelope and the blocks), `proof` (chain.proof). The kernel keeps every envelope this app
+//! answered for an arrival, and at COMMIT calls `confirm {envelopes}` (at the tip: nothing spent by
+//! a held other, headers still ours, txid-only entries still held, no two envelopes spending one
+//! output); when the entry is processed, before the handler, it runs the step `record` (args {fn:
+//! "record", envelopes}: each recorded without proving again, then subscriptions, facts, the state
+//! saved, broadcasts). Its in-VM call: `ingest {beef}` from another app's step, for a transaction
+//! made inside a handler — always verified in full, recorded in that step, each transaction left
+//! unproven broadcast (an emit), answered {txid, status, height?, reason?, by?}. src/checks.zig
+//! holds them, pure.
 //!
 //! The header chain is the host's (shruggr/skein#156): kept once per host by
 //! its kernel process, in the `host/chain` set every instance reads. A `chain`
@@ -108,6 +114,10 @@ const POINTER_FN = "pointer";
 const MERKLE_FN = "merkle";
 const REJECTED_FN = "rejected";
 
+/// The chain stage's step (plan-chain-stage.md I.6): the kernel runs it when an entry carrying
+/// `door.chain` is processed, before the handler, with args {fn: "record", envelopes}.
+const RECORD_FN = "record";
+
 fn run(a: Allocator) anyerror!void {
     const in = try vm.input(a);
     if (eql(u8, in.getText("kind") orelse "", "call")) return onCall(a, in);
@@ -120,6 +130,8 @@ fn run(a: Allocator) anyerror!void {
     const args = in.get("args") orelse return error.BadInput;
     const func = args.getText("fn") orelse "";
 
+    // The chain stage: the entry's envelopes recorded before its handler runs.
+    if (eql(u8, func, RECORD_FN)) return onRecord(a, &p, args, state, head_name);
     // 0.10.0: a status fact of a transaction we hold steps the subscription made when it was taken in.
     if (eql(u8, func, OUTPUTS_FN) and args.getCid("event") != null) return onOutputs(a, &p, args);
     // 0.11.0: a linkage fact of a transaction we hold steps the subscription made when it was taken in.
@@ -402,7 +414,49 @@ fn httpAnswer(a: Allocator, status: u64, body: Value) !Value {
     }) };
 }
 
-/// A call (`kind: "call"`): the checks (`check: true`) and the in-VM `ingest` (from a step).
+/// The chain stage's `record` step (plan-chain-stage.md I.6): every envelope the entry carries
+/// (`args.envelopes`, the kernel's copy of `door.chain`), in order, recorded without proving again
+/// (checks.recordStage); then, as `ingest` does, each newly held transaction subscribed, the proof and
+/// status facts raised (each envelope's subject's status too), the state saved and advanced, and each
+/// transaction left unproven broadcast. Ends finished with its result record {kind: "chain-result",
+/// op: "record", txids: [<each subject>], facts, state} (the kernel reads no answer). Any failure
+/// fails the step: the kernel stops the instance at that entry.
+fn onRecord(a: Allocator, p: *Step, args: Value, state: ?[]const u8, head_name: []const u8) !void {
+    const envs = args.getArray("envelopes") orelse return error.BadInput;
+    const app = p.conf.app;
+    const got = try checks.recordStage(a, &p.st, envs);
+    try subscribeAdded(a, &p.st, app);
+    for (try shape.proofEvents(a, &p.st, app)) |e| _ = try vm.emitEvent(a, e);
+    var facts: std.ArrayList(Value) = .empty;
+    try facts.appendSlice(a, try shape.statusEvents(a, &p.st, app, null));
+    // Each subject's status as it stands, also when it was held before (as `ingest` answers it).
+    for (got) |g| if (try p.st.holds(g.txid)) {
+        const now = try shape.statusNow(a, &p.st, app, g.txid);
+        var said = false;
+        for (facts.items) |f| {
+            if (eql(u8, f.getText("event").?, now.getText("event").?) and eql(u8, f.getText("status").?, now.getText("status").?)) said = true;
+        }
+        if (!said) try facts.append(a, now);
+    };
+    try raise(a, &p.st, app, facts.items);
+    const new_state = try p.st.save();
+    if (state == null or !eql(u8, state.?, new_state)) try vm.advance(head_name, new_state);
+    const txids = try a.alloc(Value, got.len);
+    for (got, txids) |g, *t| {
+        for (g.registered) |r| try vm.broadcast(a, r, (try p.st.beefOf(r)).?);
+        t.* = try p.hex(g.txid);
+    }
+    _ = try vm.finish(a, .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "kind", .value = .{ .text = "chain-result" } },
+        .{ .key = "op", .value = .{ .text = RECORD_FN } },
+        .{ .key = "txids", .value = .{ .array = txids } },
+        .{ .key = "facts", .value = .{ .uint = facts.items.len } },
+        .{ .key = "state", .value = .{ .cid = new_state } },
+    }) });
+}
+
+/// A call (`kind: "call"`): the checks (`check: true`: `beef`, `validate`, `proof`), the chain
+/// stage's `confirm` at COMMIT, and the in-VM `ingest` (from a step).
 fn onCall(a: Allocator, in: Value) !void {
     const name = in.getText("fn") orelse "";
     if (eql(u8, name, "ingest")) return ingestCall(a, in);
@@ -422,9 +476,9 @@ fn onCall(a: Allocator, in: Value) !void {
         const ev = v.get("event") orelse return vm.write(try checks.rejectBytes(a, .{ .status = 400, .code = "ERR_PROOF", .reason = "chain.proof is an event row's check" }));
         return vm.write(if (try checks.proof(a, &st, ev)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
     }
-    if (eql(u8, name, "unspent")) {
-        const pkg = v.get("request") orelse v.get("event") orelse return error.BadInput;
-        return vm.write(if (try checks.unspent(a, &st, s, pkg)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
+    if (eql(u8, name, "confirm")) {
+        const envs = v.getArray("envelopes") orelse return error.BadInput;
+        return vm.write(if (try checks.confirm(a, &st, s, envs)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
     }
     return error.UnknownFn;
 }
@@ -444,11 +498,12 @@ fn reader() chaindoor.check.Reader {
 /// `ingest {beef}` as an in-VM call (0.10.0, David 2026-11-09; SPEC 6): from a program's step, the
 /// chain app takes the BEEF in as part of that step — every transaction recorded and its state
 /// advanced (in the chain app's own scope), each newly held one subscribed (`outputs`) and given its
-/// status fact, each left unproven broadcast (the event the host carries). An envelope over a pointer
-/// record the driving entry's door.blocks lists (the chain app's own check wrote it, before the
-/// entry) is recorded without proving again; anything else is verified in full (the swap a
-/// validator signed in its step, an envelope from elsewhere). Answers the subject's status in the
-/// four words (shape.ingestAnswer). A kernel call (no step) is refused: it writes.
+/// status fact, each left unproven broadcast (the event the host carries). For a transaction made
+/// inside a handler (the swap a validator signed in its step): always verified in full — its own
+/// scripts; a parent taken from the BEEF, else from what the instance holds (held and not rejected),
+/// not proven again (the chain stage, 2026-11-30). An arrival's BEEF is not handed here: the chain
+/// stage recorded it before the handler (`record`). Answers the subject's status in the four words
+/// (shape.ingestAnswer). A kernel call (no step) is refused: it writes.
 fn ingestCall(a: Allocator, in: Value) !void {
     const step = in.get("step") orelse return vm.refuse("ingest writes: call it from a step");
     const s = vm.store();
@@ -465,14 +520,12 @@ fn ingestCall(a: Allocator, in: Value) !void {
     st.now = @intCast(step.getUint("at") orelse in.getUint("now") orelse return error.BadInput);
     const arg = try cbor.decode(a, in.getBytes("arg") orelse return error.BadInput);
     if (arg != .map) return vm.refuse("args: want a map");
-    const entry: ?Value = if (step.getCid("entry")) |ec| try s.getValue(a, ec) else null;
-    const rec = checks.record(a, &st, s, arg, entry) catch |e| switch (e) {
+    const got = checks.record(a, &st, s, arg) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.BadArgs => return vm.refuse("args.beef: want a BEEF envelope, or a BEEF (bytes, or hex)"),
         error.BadEnvelope => return vm.refuse("args.beef: not a BEEF envelope over a pointer record held here"),
         else => return vm.refuse(try std.fmt.allocPrint(a, "ingest: {s}", .{@errorName(e)})),
     };
-    const got = rec.got;
     try subscribeAdded(a, &st, conf.app);
     for (try shape.proofEvents(a, &st, conf.app)) |e| _ = try vm.emitEvent(a, e);
     try raise(a, &st, conf.app, try shape.statusEvents(a, &st, conf.app, got.txid));

@@ -68,13 +68,17 @@ else (a payment) is broadcast by them and held here as spent but unproven;
 its proof may arrive later in a BEEF someone sends. An unproven transaction
 only has to resolve when it is referenced again.
 
-Then, from another app's row (skein next, SPEC 6): name `chain.beef` in its `checks` (and
-`chain.unspent` as its `recheck` where a spend may race), and from its step call the chain app:
+Then, from another app's row (skein next, SPEC 6; the chain stage, 2026-11-30): name `chain.beef`
+in its `checks` when the request's whole body is a BEEF; when the BEEF sits in a field only that app
+understands, its own check calls `validate {beef}` on the chain program. The kernel carries what the
+chain app validated into the entry; the chain app re-confirms it at COMMIT (`confirm`: nothing
+double-spent, headers still ours) and records it before the handler runs (`record`). The handler only
+reads `chain/state`. A transaction made inside a handler is handed to the chain app and proven in full:
 
 ```zig
-// The envelope chain.beef wrote where the BEEF was (the request body): recorded in this step,
-// without proving again; the answer {txid, status, height?, reason?, by?}.
-const ans = try sk.call(a, chain_program, "ingest", .{ .beef = envelope });
+// A transaction this step made (a validator-signed swap): verified in full, recorded in this
+// step; the answer {txid, status, height?, reason?, by?}.
+const ans = try sk.call(a, chain_program, "ingest", .{ .beef = beef_bytes });
 ```
 
 Every status of every transaction is the fact `chain/tx/<txid>`. Readers that only need state read

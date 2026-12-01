@@ -1,7 +1,7 @@
 //! The chain app's pure parts (src/shape.zig, src/checks.zig), natively: its configuration, the
 //! facts it raises over a chain state in memory (0.8.0: every status a fact `chain/tx/<txid>`, a
-//! reorg's too), and (skein next, SPEC 6) its checks chain.beef / chain.proof / chain.unspent and
-//! the recording decision of `ingest`. The flow through a kernel is skein's kernel-zig/equiv/chain.ts
+//! reorg's too), and (skein next, SPEC 6; the chain stage, 2026-11-30) chain.beef, validate,
+//! confirm, the record step's recording, chain.proof, and `ingest` (always in full). The flow through a kernel is skein's kernel-zig/equiv/chain.ts
 //! (waiting on the host build).
 const std = @import("std");
 const c = @import("chain");
@@ -806,8 +806,8 @@ fn checkArg(a: std.mem.Allocator, body: []const u8) ![]u8 {
 }
 
 /// chain.beef passed: the blocks it named written (the kernel's COMMIT), the package it handed back
-/// (chain's codec), and the entry the kernel would write ({door: {blocks}}).
-const Checked = struct { pkg: Value, entry: Value, blocks: []const []const u8 };
+/// and the envelope it answered (chain's codec), and the blocks named.
+const Checked = struct { pkg: Value, env: Value, blocks: []const []const u8 };
 
 fn checkedOf(a: std.mem.Allocator, ms: *c.store.MemStore, state: []const u8, body: []const u8) !Checked {
     const out = try checks.beef(a, readerOf(ms), state, try checkArg(a, body));
@@ -821,8 +821,41 @@ fn checkedOf(a: std.mem.Allocator, ms: *c.store.MemStore, state: []const u8, bod
     const names = try a.alloc([]const u8, cids.len);
     for (out.blocks) |b| try ms.store().putBlock(b.cid, b.bytes);
     for (cids, names) |x, *n| n.* = x.cid;
-    const entry: Value = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "door", .value = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "blocks", .value = .{ .array = cids } }}) } }}) };
-    return .{ .pkg = pass.get("request").?, .entry = entry, .blocks = names };
+    // The envelope it answers is the one it put where the body was.
+    const env = pass.get("envelope").?;
+    try std.testing.expectEqualSlices(u8, try cbor.encode(a, bodyEnvelope(pass.get("request").?)), try cbor.encode(a, env));
+    return .{ .pkg = pass.get("request").?, .env = env, .blocks = names };
+}
+
+/// `validate {beef}` as another app's check calls it: passed, its blocks written (the kernel's COMMIT);
+/// the envelope it answered (chain's codec).
+fn validatedOf(a: std.mem.Allocator, ms: *c.store.MemStore, state: []const u8, bytes: []const u8) !Value {
+    var arg = sdkcbor.MapBuilder.init(a);
+    try arg.put("beef", .{ .bytes = bytes });
+    const out = try checks.validate(a, readerOf(ms), state, try sdkcbor.encode(a, arg.value()));
+    const ans = try cbor.decode(a, out.answer);
+    if (ans.get("reject")) |r| {
+        std.debug.print("refused: {s}\n", .{r.getText("reason").?});
+        return error.Refused;
+    }
+    const pass = ans.get("pass").?;
+    const cids = pass.getArray("blocks").?;
+    try std.testing.expectEqual(out.blocks.len, cids.len);
+    for (out.blocks, cids) |b, x| {
+        try std.testing.expectEqualSlices(u8, b.cid, x.cid);
+        try ms.store().putBlock(b.cid, b.bytes);
+    }
+    return pass.get("envelope").?;
+}
+
+/// The envelopes as the entry carries them (`door.chain`, through dag-cbor) and the record step reads
+/// them (`args.envelopes`).
+fn slotOf(a: std.mem.Allocator, envs: []const Value) ![]const Value {
+    const args: Value = .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "fn", .value = .{ .text = "record" } },
+        .{ .key = "envelopes", .value = .{ .array = try a.dupe(Value, envs) } },
+    }) };
+    return (try cbor.decode(a, try cbor.encode(a, args))).getArray("envelopes").?;
 }
 
 fn bodyEnvelope(pkg: Value) Value {
@@ -842,7 +875,7 @@ fn net(a: std.mem.Allocator) !Net {
     return .{ .ms = ms, .state = try st.save(), .fund = fund, .h1 = h1 };
 }
 
-test "skein next: chain.beef proves the BEEF once; ingest of its envelope (the pointer record in the entry's door.blocks) records it without proving again" {
+test "skein next (chain stage): validate proves the BEEF once; confirm passes; the record step over the slot's envelope records it without proving again — spv.calls +1 in total" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -850,20 +883,66 @@ test "skein next: chain.beef proves the BEEF once; ingest of its envelope (the p
     defer n.ms.deinit();
     const child = try spendSats(a, &n.fund.tx, 9_000, false);
     const calls0 = c.spv.calls;
-    const ck = try checkedOf(a, n.ms, n.state, try beefWith(a, n.fund, child, true));
+    const env = try validatedOf(a, n.ms, n.state, try beefWith(a, n.fund, child, true));
     try std.testing.expectEqual(calls0 + 1, c.spv.calls);
-    const env = bodyEnvelope(ck.pkg);
     try std.testing.expect(c.record.envelopeOf(env) != null);
     var st = try c.state.State.load(a, n.ms.store(), n.state, .regtest);
-    const arg: Value = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "beef", .value = env }}) };
-    const rec = try checks.record(a, &st, n.ms.store(), arg, ck.entry);
-    try std.testing.expect(rec.checked);
+    const envs = try slotOf(a, &.{env});
+    try std.testing.expect((try checks.confirm(a, &st, n.ms.store(), envs)) == null);
+    const got = try checks.recordStage(a, &st, envs);
     try std.testing.expectEqual(calls0 + 1, c.spv.calls); // recorded once, not verified twice
-    try std.testing.expectEqualSlices(u8, &child.txid, &rec.got.txid);
-    try std.testing.expectEqual(@as(usize, 1), rec.got.registered.len); // broadcast
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    try std.testing.expectEqualSlices(u8, &child.txid, &got[0].txid);
+    try std.testing.expectEqual(@as(usize, 1), got[0].registered.len); // broadcast
+    try std.testing.expect(try st.holds(child.txid));
+    // chain.beef's envelope (door 1) records the same way.
+    var n2 = try net(a);
+    defer n2.ms.deinit();
+    const ck = try checkedOf(a, n2.ms, n2.state, try beefWith(a, n2.fund, child, true));
+    var st2 = try c.state.State.load(a, n2.ms.store(), n2.state, .regtest);
+    const calls1 = c.spv.calls;
+    _ = try checks.recordStage(a, &st2, try slotOf(a, &.{ck.env}));
+    try std.testing.expectEqual(calls1, c.spv.calls);
+    try std.testing.expectEqualStrings(try st.save(), try st2.save());
 }
 
-test "skein next: a forged pointer record NOT in the entry's door.blocks is verified in full — its spoiled script refused" {
+test "skein next (chain stage): record over two envelopes in order — the same chain state as ingesting both BEEFs in full in that order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var n = try net(a);
+    defer n.ms.deinit();
+    const ta = try spendSats(a, &n.fund.tx, 9_000, false);
+    const tc = try spendSats(a, &ta.tx, 8_000, false);
+    // Each BEEF stands on its own: the second carries the first's transaction too.
+    const b1 = try beefWith(a, n.fund, ta, true);
+    const bumps = try a.dupe(c.bsvz.spv.MerklePath, &.{try c.bsvz.spv.MerklePath.parse(a, try soloPath(a, 1, n.fund.txid))});
+    const b2 = try c.beef.serialize(a, .{ .version = c.beef.V2, .atomic = tc.txid, .bumps = bumps, .entries = try a.dupe(c.beef.Entry, &.{
+        .{ .txid = n.fund.txid, .format = .raw_with_bump, .bump = 0, .raw = n.fund.raw, .tx = n.fund.tx },
+        .{ .txid = ta.txid, .format = .raw, .raw = ta.raw, .tx = ta.tx },
+        .{ .txid = tc.txid, .format = .raw, .raw = tc.raw, .tx = tc.tx },
+    }) });
+    const e1 = try validatedOf(a, n.ms, n.state, b1);
+    const e2 = try validatedOf(a, n.ms, n.state, b2);
+    const envs = try slotOf(a, &.{ e1, e2 });
+    var st = try c.state.State.load(a, n.ms.store(), n.state, .regtest);
+    st.now = 7;
+    try std.testing.expect((try checks.confirm(a, &st, n.ms.store(), envs)) == null);
+    const calls0 = c.spv.calls;
+    const got = try checks.recordStage(a, &st, envs);
+    try std.testing.expectEqual(calls0, c.spv.calls);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualSlices(u8, &ta.txid, &got[0].txid);
+    try std.testing.expectEqualSlices(u8, &tc.txid, &got[1].txid);
+    try std.testing.expect((try st.holds(ta.txid)) and (try st.holds(tc.txid)));
+    var full = try c.state.State.load(a, n.ms.store(), n.state, .regtest);
+    full.now = 7;
+    _ = try full.ingest(b1);
+    _ = try full.ingest(b2);
+    try std.testing.expectEqualStrings(try full.save(), try st.save());
+}
+
+test "skein next (chain stage): a transaction made inside handed to ingest is proven on its own — a forged pointer record verified in full (ScriptFailed); a child's parent taken from held state, not the BEEF's ancestry; a rejected parent is not held" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -875,7 +954,7 @@ test "skein next: a forged pointer record NOT in the entry's door.blocks is veri
     // claiming it proven by the BUMP; put as any program may put a block.
     const bad = try spendSats(a, &n.fund.tx, 9_000, true);
     _ = try n.ms.store().putBitcoin(a, .tx, bad.raw);
-    const e = c.record.envelopeOf(bodyEnvelope(ck.pkg)).?;
+    const e = c.record.envelopeOf(ck.env).?;
     const rec0 = try n.ms.store().getValue(a, e.beef);
     var fields: std.ArrayList(cbor.Entry) = .empty;
     for (rec0.map) |f| {
@@ -896,27 +975,60 @@ test "skein next: a forged pointer record NOT in the entry's door.blocks is veri
     const arg: Value = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "beef", .value = env }}) };
     var st = try c.state.State.load(a, n.ms.store(), n.state, .regtest);
     const calls0 = c.spv.calls;
-    // The entry lists the check's own record, not the forgery.
-    try std.testing.expect(!checks.attested(ck.entry, forged));
-    try std.testing.expectError(error.ScriptFailed, checks.record(a, &st, n.ms.store(), arg, ck.entry));
+    try std.testing.expectError(error.ScriptFailed, checks.record(a, &st, n.ms.store(), arg));
     try std.testing.expectEqual(calls0 + 1, c.spv.calls);
     try std.testing.expect(!(try st.holds(bad.txid)));
-    // No entry at all (a caller with no door): verified in full too.
-    try std.testing.expectError(error.ScriptFailed, checks.record(a, &st, n.ms.store(), arg, null));
+
+    // The child held (the chain stage recorded it); a grandchild made inside a handler, handed to
+    // ingest as an Atomic BEEF of itself alone: its parent is not in the BEEF — looked up in the
+    // instance's held transactions (spv.zig) — and the funding is not needed. Verified once, held.
+    _ = try checks.recordStage(a, &st, try slotOf(a, &.{ck.env}));
+    const held = try st.save();
+    const made = try spendSats(a, &child.tx, 8_000, false);
+    const alone = try beefWith(a, n.fund, made, false);
+    const lone: Value = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "beef", .value = .{ .bytes = alone } }}) };
+    const calls1 = c.spv.calls;
+    const got = try checks.record(a, &st, n.ms.store(), lone);
+    try std.testing.expectEqual(calls1 + 1, c.spv.calls);
+    try std.testing.expectEqualSlices(u8, &made.txid, &got.txid);
+    try std.testing.expect(try st.holds(made.txid));
+    try std.testing.expectEqual(@as(usize, 1), got.registered.len); // itself only: the child was registered when it was recorded
+    // Held means held and not rejected: the child rejected, the same grandchild has no source.
+    var st2 = try c.state.State.load(a, n.ms.store(), held, .regtest);
+    _ = try st2.applyStatus(child.txid, "REJECTED", null);
+    try std.testing.expectError(error.MissingInput, checks.record(a, &st2, n.ms.store(), lone));
+    try std.testing.expect(!(try st2.holds(made.txid)));
 }
 
-test "skein next: a BEEF with a missing source refused by chain.beef, nothing named to store" {
+test "skein next (chain stage): validate over an arg that is not dag-cbor, chain.beef over a missing source, a body that is not a BEEF or an event — 400 ERR_BEEF, nothing named to store" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var n = try net(a);
     defer n.ms.deinit();
     const child = try spendSats(a, &n.fund.tx, 9_000, false);
+    const missing = try beefWith(a, n.fund, child, false);
     const before = n.ms.count();
-    const out = try checks.beef(a, readerOf(n.ms), n.state, try checkArg(a, try beefWith(a, n.fund, child, false)));
-    const ans = try cbor.decode(a, out.answer);
-    try std.testing.expect(std.mem.startsWith(u8, ans.get("reject").?.getText("reason").?, "MissingInput"));
-    try std.testing.expectEqual(@as(usize, 0), out.blocks.len);
+    const refused = struct {
+        fn f(al: std.mem.Allocator, out: checks.Beef, why: ?[]const u8) !void {
+            const ans = try cbor.decode(al, out.answer);
+            const r = ans.get("reject").?;
+            try std.testing.expectEqual(@as(?u64, 400), r.getUint("status"));
+            try std.testing.expectEqualStrings("ERR_BEEF", r.getText("code").?);
+            if (why) |w| try std.testing.expect(std.mem.startsWith(u8, r.getText("reason").?, w));
+            try std.testing.expectEqual(@as(usize, 0), out.blocks.len);
+        }
+    }.f;
+    try refused(a, try checks.validate(a, readerOf(n.ms), n.state, "not cbor"), "validate takes");
+    try refused(a, try checks.beef(a, readerOf(n.ms), n.state, try checkArg(a, missing)), "MissingInput");
+    try refused(a, try checks.beef(a, readerOf(n.ms), n.state, try checkArg(a, "{}")), chaindoor.check.NOT_A_BEEF_BODY);
+    var ev = sdkcbor.MapBuilder.init(a);
+    try ev.put("kind", sdkcbor.string("deploy"));
+    try ev.put("beef", .{ .bytes = try beefWith(a, n.fund, child, true) });
+    var earg = sdkcbor.MapBuilder.init(a);
+    try earg.put("event", ev.value());
+    try earg.put("row", .{ .map = &.{} });
+    try refused(a, try checks.beef(a, readerOf(n.ms), n.state, try sdkcbor.encode(a, earg.value())), chaindoor.check.NOT_A_REQUEST);
     try std.testing.expectEqual(before, n.ms.count());
 }
 
@@ -961,7 +1073,7 @@ test "skein next: validate {beef} as another app's check calls it — the envelo
     }
 }
 
-test "skein next: chain.unspent refuses the second of two transactions spending one output (naming the first); a mined one is never refused; a header moved refuses" {
+test "skein next (chain stage): confirm — ERR_SPENT for the second of two spending one output (naming the first); a mined one never refused; ERR_REORGED; ERR_HELD for a txid-only entry since rejected; ERR_CONFLICT for two envelopes spending one output (the same one twice passes)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -969,35 +1081,58 @@ test "skein next: chain.unspent refuses the second of two transactions spending 
     defer n.ms.deinit();
     const ta = try spendSats(a, &n.fund.tx, 9_000, false);
     const tb = try spendSats(a, &n.fund.tx, 8_000, false);
-    // Both checked against the same committed state (in parallel, say): both pass the check.
-    const cka = try checkedOf(a, n.ms, n.state, try beefWith(a, n.fund, ta, true));
-    const ckb = try checkedOf(a, n.ms, n.state, try beefWith(a, n.fund, tb, true));
-    // A commits first: its recheck passes, its step records it.
+    // Both validated against the same committed state: both pass.
+    const ea = try validatedOf(a, n.ms, n.state, try beefWith(a, n.fund, ta, true));
+    const eb = (try checkedOf(a, n.ms, n.state, try beefWith(a, n.fund, tb, true))).env;
+    // In one arrival: ERR_CONFLICT; the same envelope twice is no conflict.
+    var st0 = try c.state.State.load(a, n.ms.store(), n.state, .regtest);
+    const both = (try checks.confirm(a, &st0, n.ms.store(), try slotOf(a, &.{ ea, eb }))).?;
+    try std.testing.expectEqual(@as(u16, 409), both.status);
+    try std.testing.expectEqualStrings("ERR_CONFLICT", both.code);
+    try std.testing.expect(std.mem.indexOf(u8, both.reason, &c.header.toHex(ta.txid)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, both.reason, &c.header.toHex(tb.txid)) != null);
+    try std.testing.expect((try checks.confirm(a, &st0, n.ms.store(), try slotOf(a, &.{ ea, ea }))) == null);
+    // A commits first: confirm passes, the record step records it.
     var st = try c.state.State.load(a, n.ms.store(), n.state, .regtest);
-    try std.testing.expect((try checks.unspent(a, &st, n.ms.store(), cka.pkg)) == null);
-    const arg: Value = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "beef", .value = bodyEnvelope(cka.pkg) }}) };
-    _ = try checks.record(a, &st, n.ms.store(), arg, cka.entry);
+    try std.testing.expect((try checks.confirm(a, &st, n.ms.store(), try slotOf(a, &.{ea}))) == null);
+    _ = try checks.recordStage(a, &st, try slotOf(a, &.{ea}));
     const tip = try st.save();
-    // B's recheck at the tip: refused, A named; nothing of B written.
+    // B's confirm at the tip: refused, A named; nothing of B written.
     var st2 = try c.state.State.load(a, n.ms.store(), tip, .regtest);
-    const r = (try checks.unspent(a, &st2, n.ms.store(), ckb.pkg)).?;
+    const r = (try checks.confirm(a, &st2, n.ms.store(), try slotOf(a, &.{eb}))).?;
     try std.testing.expectEqual(@as(u16, 409), r.status);
+    try std.testing.expectEqualStrings("ERR_SPENT", r.code);
     try std.testing.expect(std.mem.indexOf(u8, r.reason, &c.header.toHex(ta.txid)) != null);
     try std.testing.expect(std.mem.startsWith(u8, r.reason, "InputSpent"));
     try std.testing.expect(!(try st2.holds(tb.txid)));
+    // A's child naming A by txid alone (A held, not rejected): validated; A then rejected — ERR_HELD.
+    const kid = try spendSats(a, &ta.tx, 8_000, false);
+    const v2 = try c.beef.serialize(a, .{ .version = c.beef.V2, .atomic = null, .bumps = &.{}, .entries = try a.dupe(c.beef.Entry, &.{
+        .{ .txid = ta.txid, .format = .txid_only },
+        .{ .txid = kid.txid, .format = .raw, .raw = kid.raw, .tx = kid.tx },
+    }) });
+    const ek = try validatedOf(a, n.ms, tip, v2);
+    try std.testing.expect((try checks.confirm(a, &st2, n.ms.store(), try slotOf(a, &.{ek}))) == null);
+    var st4 = try c.state.State.load(a, n.ms.store(), tip, .regtest);
+    _ = try st4.applyStatus(ta.txid, "REJECTED", null);
+    const gone = (try checks.confirm(a, &st4, n.ms.store(), try slotOf(a, &.{ek}))).?;
+    try std.testing.expectEqual(@as(u16, 409), gone.status);
+    try std.testing.expectEqualStrings("ERR_HELD", gone.code);
+    try std.testing.expect(std.mem.indexOf(u8, gone.reason, &c.header.toHex(ta.txid)) != null);
     // B mined (its BEEF proves it at 2): passes — the chain state rejects what it double-spends.
     _ = try st2.addHeaders(&.{&mine(c.header.hash(&n.h1), tb.txid, 1_700_001_200)});
     const tip2 = try st2.save();
     const bumps = try a.dupe(c.bsvz.spv.MerklePath, &.{try c.bsvz.spv.MerklePath.parse(a, try soloPath(a, 2, tb.txid))});
     const mined = try c.beef.serialize(a, .{ .version = c.beef.V2, .atomic = tb.txid, .bumps = bumps, .entries = try a.dupe(c.beef.Entry, &.{.{ .txid = tb.txid, .format = .raw_with_bump, .bump = 0, .raw = tb.raw, .tx = tb.tx }}) });
-    const ckm = try checkedOf(a, n.ms, tip2, mined);
+    const em = try validatedOf(a, n.ms, tip2, mined);
     var st3 = try c.state.State.load(a, n.ms.store(), tip2, .regtest);
-    try std.testing.expect((try checks.unspent(a, &st3, n.ms.store(), ckm.pkg)) == null);
+    try std.testing.expect((try checks.confirm(a, &st3, n.ms.store(), try slotOf(a, &.{em}))) == null);
     // The header at 2 the check relied on replaced (a reorg between CHECK and COMMIT): refused.
     const alt2 = mine(c.header.hash(&n.h1), .{7} ** 32, 1_700_001_201);
     const alt3 = mine(c.header.hash(&alt2), .{8} ** 32, 1_700_001_202);
     _ = try st3.addHeaders(&.{ &alt2, &alt3 });
-    const moved = (try checks.unspent(a, &st3, n.ms.store(), ckm.pkg)).?;
+    const moved = (try checks.confirm(a, &st3, n.ms.store(), try slotOf(a, &.{em}))).?;
+    try std.testing.expectEqual(@as(u16, 409), moved.status);
     try std.testing.expectEqualStrings("ERR_REORGED", moved.code);
 }
 
@@ -1057,4 +1192,9 @@ test "skein next: the manifest — a rejection only on its row (/chain/rejected,
     }
     try std.testing.expectEqual(@as(usize, 1), rejected);
     try std.testing.expect(m.object.get("roles").?.object.get("status") != null);
+    // The chain stage (2026-11-30): provides `validate` (door 2) beside `ingest`; no row names a recheck.
+    const fns = m.object.get("provides").?.array.items[0].object.get("functions").?.object;
+    try std.testing.expect(fns.get("validate") != null and fns.get("ingest") != null);
+    try std.testing.expectEqual(false, fns.get("validate").?.object.get("writes").?.bool);
+    for (rows) |r| try std.testing.expect(r.object.get("recheck") == null);
 }
