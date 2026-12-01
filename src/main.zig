@@ -24,7 +24,7 @@
 //! the blocks named; the package handed back with the body replaced by the envelope; the envelope),
 //! `validate` (door 2: another app's check hands it {beef: bytes} from a field only it knows; the
 //! envelope and the blocks), `proof` (chain.proof). The kernel keeps every envelope this app
-//! answered for an arrival, and at COMMIT calls `confirm {envelopes}` (at the tip: nothing spent by
+//! answered for an arrival, and at COMMIT calls `recheck {envelopes}` (at the tip: nothing spent by
 //! a held other, headers still ours, txid-only entries still held, no two envelopes spending one
 //! output); when the entry is processed, before the handler, it runs the step `record` (args {fn:
 //! "record", envelopes}: each recorded without proving again, then subscriptions, facts, the state
@@ -456,7 +456,7 @@ fn onRecord(a: Allocator, p: *Step, args: Value, state: ?[]const u8, head_name: 
 }
 
 /// A call (`kind: "call"`): the checks (`check: true`: `beef`, `validate`, `proof`), the chain
-/// stage's `confirm` at COMMIT, and the in-VM `ingest` (from a step).
+/// stage's `recheck` at COMMIT, and the in-VM `ingest` (from a step).
 fn onCall(a: Allocator, in: Value) !void {
     const name = in.getText("fn") orelse "";
     if (eql(u8, name, "ingest")) return ingestCall(a, in);
@@ -476,9 +476,9 @@ fn onCall(a: Allocator, in: Value) !void {
         const ev = v.get("event") orelse return vm.write(try checks.rejectBytes(a, .{ .status = 400, .code = "ERR_PROOF", .reason = "chain.proof is an event row's check" }));
         return vm.write(if (try checks.proof(a, &st, ev)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
     }
-    if (eql(u8, name, "confirm")) {
+    if (eql(u8, name, "recheck")) {
         const envs = v.getArray("envelopes") orelse return error.BadInput;
-        return vm.write(if (try checks.confirm(a, &st, s, envs)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
+        return vm.write(if (try checks.recheck(a, &st, s, envs)) |r| try checks.rejectBytes(a, r) else try checks.passBytes(a));
     }
     return error.UnknownFn;
 }

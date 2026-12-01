@@ -8,7 +8,7 @@
 //!                  and the envelope (the kernel keeps it for the chain stage); anything else refused
 //!   validate       called by another app's check (door 2) with dag-cbor {beef: bytes}: the same
 //!                  proof (chaindoor `pointerOf`); passed with the envelope and the blocks
-//!   confirm        the chain stage at COMMIT, at the tip, over the arrival's envelopes: no
+//!   recheck        the chain stage at COMMIT, at the tip, over the arrival's envelopes: no
 //!                  transaction they bring in spends an output a held, non-rejected other one
 //!                  already spends (a BEEF-proven one never refused); every header a BUMP was checked
 //!                  against still ours; every txid-only entry still held and not rejected; no two
@@ -128,9 +128,9 @@ pub fn proof(a: Allocator, st: *State, ev: Value) !?Refusal {
     return null;
 }
 
-// ------------------------------------------------------------ confirm
+// ------------------------------------------------------------ recheck
 
-/// `confirm` (the chain stage at COMMIT, at the tip: the chain state as it stands then) over the
+/// `recheck` (the chain stage at COMMIT, at the tip: the chain state as it stands then) over the
 /// arrival's envelopes, in the order the kernel captured them: null (passes), or the refusal. Per
 /// envelope's pointer record: each BUMP's header (the one the check found, `block`) must still be
 /// ours at its height (409 ERR_REORGED); each transaction named by txid alone must still be held and
@@ -139,7 +139,7 @@ pub fn proof(a: Allocator, st: *State, ev: Value) !?Refusal {
 /// (`State.spentInput`, 409 ERR_SPENT), nor one a different transaction of another envelope of this
 /// arrival spends (409 ERR_CONFLICT). A transaction its BEEF proves (mined) is never refused: the
 /// chain state rejects what it double-spends. A record or transaction not readable: 500 ERR_UNSPENT.
-pub fn confirm(a: Allocator, st: *State, s: Store, envs: []const Value) !?Refusal {
+pub fn recheck(a: Allocator, st: *State, s: Store, envs: []const Value) !?Refusal {
     const Spend = struct { by: [32]u8, env: usize };
     var spends: std.AutoHashMapUnmanaged([36]u8, Spend) = .empty;
     for (envs, 0..) |env, ei| {
@@ -192,8 +192,8 @@ pub fn confirm(a: Allocator, st: *State, s: Store, envs: []const Value) !?Refusa
 
 /// The chain stage's `record` step (main.zig `onRecord`), its recording: each envelope the entry
 /// carries (`door.chain`, handed in as the step's `args.envelopes`), in order, recorded without
-/// proving again (`State.ingestChecked`) — the chain app proved each before the entry, and `confirm`
-/// re-confirmed it at COMMIT. Nothing else of the entry is read.
+/// proving again (`State.ingestChecked`) — the chain app proved each before the entry, and `recheck`
+/// rechecked it at COMMIT. Nothing else of the entry is read.
 pub fn recordStage(a: Allocator, st: *State, envs: []const Value) ![]const c.state.Ingested {
     const out = try a.alloc(c.state.Ingested, envs.len);
     for (envs, out) |env, *o| o.* = try st.ingestChecked(env);

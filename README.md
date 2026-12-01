@@ -71,7 +71,7 @@ only has to resolve when it is referenced again.
 Then, from another app's row (skein next, SPEC 6; the chain stage, 2026-11-30): name `chain.beef`
 in its `checks` when the request's whole body is a BEEF; when the BEEF sits in a field only that app
 understands, its own check calls `validate {beef}` on the chain program. The kernel carries what the
-chain app validated into the entry; the chain app re-confirms it at COMMIT (`confirm`: nothing
+chain app validated into the entry; the chain app rechecks it at COMMIT (`recheck`: nothing
 double-spent, headers still ours) and records it before the handler runs (`record`). The handler only
 reads `chain/state`. A transaction made inside a handler is handed to the chain app and proven in full:
 
