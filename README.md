@@ -108,7 +108,17 @@ Zig 0.16.0 (`mise.toml`).
 zig build          # zig-out/bin/chain.wasm
 zig build bin      # the same into bin/chain.wasm (commit it; the build is reproducible)
 zig build test     # src/shape.zig natively, over a chain state in memory
+zig build dist     # zig-out/dist/chain/: etc/app.json + bin/chain.wasm, the node image's install folder
 ```
+
+### The node image (skein next)
+
+`image/` is the image an install's chain node is made from (skein `next`'s Go host: `-node-image`): the
+default rows (`etc/routes.json`, `etc/config.json`, copied from skein `images/default`) and
+`etc/apps.json` installing `../zig-out/dist/chain` (run `zig build dist` first). Every product host
+(the OpNS host, Open Exchange) makes its node from it. As shipped it keeps the claim row: a host
+that can be reached from off the box copies the image and grants `root` to its own key in the
+copy's `etc/config.json` (the kernel then drops the claim row), as the product's deploy notes say.
 
 With a local SDK checkout: `zig build --fork=../skein-sdk`. The flow through
 a kernel (install, ingest, broadcast, statuses, proofs, the answers, at boot
@@ -119,6 +129,7 @@ at a pinned commit.
 |---|---|
 | `bin/chain.wasm` | the program (wasm32-wasi) |
 | `etc/app.json` | the manifest |
+| `image/` | the node image (above) |
 | `src/main.zig` | the steps: messages, events, statuses, the awaiting thread, the `outputs` subscription; the reads and `ingest` as a call |
 | `src/shape.zig` | configuration, functions, answer shapes (pure) |
 | `src/vm.zig` | the `skein` imports over the SDK chain library's values |
