@@ -89,8 +89,12 @@ Configuration is `config.chain` in the manifest: `network` (`main`, `test`,
 applies, else `main`. The chain app never rejects a transaction on a clock
 of its own: one it cannot prove stays unproven for as long as it is held.
 
-The image grants `chain.status` to the host's status service key (its rejections arrive at
-`/chain/rejected`).
+The role `chain.status` (who may post a rejection at `/chain/rejected`) is granted to the host's
+status service key by the host that makes the node: skein next's Go host adds it to the image's
+`etc/config.json` as it makes the node (`host.StatusRole`, the key `[2, "skein provider"]` key ID
+`status` from its master key). The image itself grants it to no key; a node made before the host did
+this, or made elsewhere, grants it to no one until root grants it, and the host's attestations are
+then refused (logged by the host).
 
 Installed as the install's one node (skein next, step 1), the host's chain service registers a BEEF at
 `/chain/register` (`?watcher=<handle>&callback=<event name>`; reached only through that service):
@@ -119,6 +123,7 @@ default rows (`etc/routes.json`, `etc/config.json`, copied from skein `images/de
 (the OpNS host, Open Exchange) makes its node from it. As shipped it keeps the claim row: a host
 that can be reached from off the box copies the image and grants `root` to its own key in the
 copy's `etc/config.json` (the kernel then drops the claim row), as the product's deploy notes say.
+The host adds the `chain.status` grant itself as it makes the node (above); the copy need not.
 
 With a local SDK checkout: `zig build --fork=../skein-sdk`. The flow through
 a kernel (install, ingest, broadcast, statuses, proofs, the answers, at boot
